@@ -1,0 +1,9 @@
+/build/
+*.exe
+*.o
+*.obj
+*.pdb
+*.log
+/.vscode/
+Thumbs.db
+.DS_Store
