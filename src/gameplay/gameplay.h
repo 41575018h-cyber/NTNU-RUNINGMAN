@@ -18,5 +18,7 @@ void UpdateGameplay(Game *game, float dt);
 void GameplayGameOver(Game *game);
 GameplayStats GetGameplayStats(void);
 bool GameplayOverlaps(BoundingBox playerBox, BoundingBox objectBox);
+// 角色盒使用世界座標，障礙物盒的 Z 使用里程，distance 須與場景繪圖一致。
+bool GameplayHitsObstacle(BoundingBox playerBox, BoundingBox obstacleBox, float distance);
 
 #endif

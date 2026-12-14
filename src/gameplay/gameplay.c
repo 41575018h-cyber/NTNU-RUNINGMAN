@@ -81,3 +81,18 @@ bool GameplayOverlaps(BoundingBox playerBox, BoundingBox objectBox)
 {
     return CheckCollisionBoxes(playerBox, objectBox);
 }
+
+static BoundingBox GameplayToWorldBounds(BoundingBox obstacleBox, float distance)
+{
+    // 世界 Z = 跑步距離 - 障礙物里程，方向反轉後要交換上下界。
+    BoundingBox worldBox = obstacleBox;
+    worldBox.min.z = distance - obstacleBox.max.z;
+    worldBox.max.z = distance - obstacleBox.min.z;
+    return worldBox;
+}
+
+bool GameplayHitsObstacle(BoundingBox playerBox, BoundingBox obstacleBox, float distance)
+{
+    BoundingBox worldBox = GameplayToWorldBounds(obstacleBox, distance);
+    return GameplayOverlaps(playerBox, worldBox);
+}
