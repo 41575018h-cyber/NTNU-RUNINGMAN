@@ -15,6 +15,8 @@ void InitGameplay(void);
 // 開新局時保留最高分；距離歸零與切換遊戲狀態由主程式負責。
 void ResetGameplay(Game *game);
 void UpdateGameplay(Game *game, float dt);
+// 在 BeginMode3D() 與 EndMode3D() 之間呼叫，只繪製目前有效的金幣。
+void DrawGameplay(const Game *game);
 void GameplayGameOver(Game *game);
 GameplayStats GetGameplayStats(void);
 bool GameplayOverlaps(BoundingBox playerBox, BoundingBox objectBox);

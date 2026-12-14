@@ -15,6 +15,9 @@
 #define COIN_RECYCLE 6.0f
 #define COIN_HEIGHT 1.0f
 #define COIN_HALF_SIZE 0.35f
+#define COIN_RADIUS 0.30f
+#define COIN_THICKNESS 0.08f
+#define COIN_SPIN_PERIOD 2.0f
 #define COIN_MARGIN 0.5f
 #define COIN_MAX_SWEEP_DISTANCE 12.0f
 
@@ -39,6 +42,7 @@ typedef struct {
     float nextCoinDistance;
     int lastCoinLane;
     unsigned int coinSeed;
+    double coinSpinTime;  // 本圈已經過的秒數，重開時隨 GameplayState 歸零
     CoinMotion previousCoinMotion;
 } GameplayState;
 
@@ -80,14 +84,16 @@ void ResetGameplay(Game *game)
 
 void UpdateGameplay(Game *game, float dt)
 {
-    // main 已用 dt 累加距離，這裡只讀取目前里程。
-    (void)dt;
     if (game->state != GAME_RUNNING || gameplay.finished || !isfinite(game->distance)) {
         gameplay.previousCoinMotion.valid = false;
         return;
     }
 
     InitGameplay();
+    // 距離由 main 更新；動畫只在遊戲進行時推進，每兩秒轉一圈。
+    if (isfinite(dt) && dt > 0.0f) {
+        gameplay.coinSpinTime = fmod(gameplay.coinSpinTime + dt, COIN_SPIN_PERIOD);
+    }
     gameplay.stats.score = CalculateScore(game->distance, gameplay.stats.coins);
     UpdateDifficulty(game);
 }
@@ -197,6 +203,31 @@ static BoundingBox CoinBounds(const Coin *coin)
         {x - r, COIN_HEIGHT - r, z - r},
         {x + r, COIN_HEIGHT + r, z + r}
     };
+}
+
+void DrawGameplay(const Game *game)
+{
+    if (game->state == GAME_MENU || !isfinite(game->distance)) return;
+
+    // 圓柱軸從 +Z 朝 +X 旋轉，兩端各距中心半個厚度。
+    float angle = (float)(gameplay.coinSpinTime / COIN_SPIN_PERIOD) * 2.0f * PI;
+    float dx = sinf(angle) * COIN_THICKNESS * 0.5f;
+    float dz = cosf(angle) * COIN_THICKNESS * 0.5f;
+    for (int i = 0; i < MAX_COINS; i++) {
+        const Coin *coin = &gameplay.coins[i];
+        if (!coin->active) continue;
+
+        // 直接取世界碰撞盒中心，避免繪圖和拾取各算一套座標。
+        BoundingBox box = GameplayToWorldBounds(CoinBounds(coin), game->distance);
+        Vector3 center = {
+            (box.min.x + box.max.x) * 0.5f,
+            (box.min.y + box.max.y) * 0.5f,
+            (box.min.z + box.max.z) * 0.5f
+        };
+        Vector3 back = {center.x - dx, center.y, center.z - dz};
+        Vector3 front = {center.x + dx, center.y, center.z + dz};
+        DrawCylinderEx(back, front, COIN_RADIUS, COIN_RADIUS, 32, GOLD);
+    }
 }
 
 // 使用獨立的亂數序列，重開時可重現相同排列。
