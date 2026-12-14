@@ -18,8 +18,16 @@ typedef struct {
 typedef struct {
     int music;  // 0 到 100
     int effects;
+    bool muted;
 } UIVolume;
 
+typedef enum {
+    UI_JUMP, UI_SLIDE, UI_PICKUP, UI_HIT
+} UIEvent;
+
+// 動作成功或碰撞時通知一次；金幣由快照差值觸發。
+void NotifyUI(UIEvent event);
+void SetUIItemTime(float remaining, float duration);
 // 開窗後初始化，關窗前釋放。每幀由核心處理 UpdateUI 回傳的事件。
 void InitUI(void);
 UIAction UpdateUI(const Game *game, float dt);

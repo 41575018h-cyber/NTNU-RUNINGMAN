@@ -2,6 +2,7 @@
 
 // 只供獨立預覽，不加入正式遊戲的編譯清單。
 #ifdef UI_PREVIEW
+#include <math.h>
 #include "campus/campus.h"
 #include "player/player.h"
 
@@ -15,12 +16,16 @@ int main(void)
     InitPlayer(&game.player);
     Camera3D camera = {{0, 4, 7}, {0, 1, -5}, {0, 1, 0}, 55, CAMERA_PERSPECTIVE};
     UIStats sample = {.best = 9600};
+    float itemTime = 0;
     bool quit = false;
     while (!quit && !WindowShouldClose()) {
-        switch (UpdateUI(&game, GetFrameTime())) {
+        float dt = GetFrameTime();
+        switch (UpdateUI(&game, dt)) {
             case UI_START:
             case UI_RESTART:
                 sample = (UIStats){0, 0, sample.best, false};
+                game.distance = 0;
+                itemTime = 0;
                 game.state = GAME_RUNNING;
                 break;
             case UI_RESUME: game.state = GAME_RUNNING; break;
@@ -31,10 +36,30 @@ int main(void)
         }
         // 固定展示資料，供檢查位數、版面與結算提示。
         if (game.state == GAME_RUNNING) {
-            if (IsKeyPressed(KEY_SPACE)) sample = (UIStats){4820, 37, sample.best, false};
+            game.distance += RUN_SPEED * dt;
+            if (IsKeyPressed(KEY_J)) NotifyUI(UI_JUMP);
+            if (IsKeyPressed(KEY_S)) NotifyUI(UI_SLIDE);
+            if (IsKeyPressed(KEY_H)) NotifyUI(UI_HIT);
+            itemTime = fmaxf(0, itemTime - dt);
+            if (IsKeyPressed(KEY_I)) {
+                NotifyUI(UI_PICKUP);
+                itemTime = 8;
+            }
+            SetUIItemTime(itemTime, 8);
+            if (IsKeyPressed(KEY_F)) sample.score += 100;
+            if (IsKeyPressed(KEY_R)) sample.score = sample.best + 100;
+            if (IsKeyPressed(KEY_C)) sample.coins++;
+            if (IsKeyPressed(KEY_SPACE)) {
+                sample.score += 4820;
+                sample.coins += 37;
+            }
+            if (sample.score > sample.best) {
+                sample.best = sample.score;
+                sample.newRecord = true;
+            }
             if (IsKeyPressed(KEY_G)) game.state = GAME_OVER;
             if (IsKeyPressed(KEY_N)) {
-                sample = (UIStats){12500, 84, 12500, true};
+                sample = (UIStats){sample.best + 2900, 84, sample.best + 2900, true};
                 game.state = GAME_OVER;
             }
         }
@@ -42,7 +67,7 @@ int main(void)
         BeginDrawing();
         ClearBackground(SKYBLUE);
         BeginMode3D(camera);
-        DrawCampus(0);
+        DrawCampus(game.distance);
         DrawPlayer(&game.player);
         EndMode3D();
         DrawUI(&game);
