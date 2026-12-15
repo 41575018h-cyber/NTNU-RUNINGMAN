@@ -7,11 +7,20 @@
 #define PLAYER_STANDING_HEIGHT 1.8f
 #define PLAYER_SLIDING_HEIGHT  (PLAYER_STANDING_HEIGHT * 0.5f)
 
+// 碰撞盒前後深度（公尺）：軀幹深度約 0.34，左右兩側各留約 0.05，
+// 只包住身體核心，不包含背後書包與擺動中的腳跟，避免提前勾到箱子。
+#define PLAYER_COLLISION_DEPTH 0.44f
+
 // 換道平滑移動速度（公尺／秒）：每幀朝目標跑道靠近，但不會衝過目標。
 #define LANE_SWITCH_SPEED 12.0f
 
 // 跳躍初速與重力加速度（公尺／秒、公尺／秒平方）。
-#define PLAYER_JUMP_VELOCITY 10.0f
+// 紙箱碰撞盒頂部約 1.2 公尺、前後深度約 1.4 公尺（組員模組規格，唯讀參考）。
+// 最高點約 11.5^2 / (2*30) = 2.20 公尺，比箱頂高約 1.0 公尺；
+// 滯空時間約 2*11.5/30 = 0.77 秒，其中底部高於箱頂約 0.52 秒，
+// 以初始速度 8 公尺／秒可前進約 4.1 公尺，遠大於箱子深度 1.4
+// 加上角色深度 0.44（合計約 1.84 公尺），跳起時機有充足容錯。
+#define PLAYER_JUMP_VELOCITY 11.5f
 #define PLAYER_GRAVITY       30.0f
 
 // 滑行持續時間（秒），時間到自動恢復站立。
@@ -72,7 +81,7 @@ void InitPlayer(Player *player)
     slideStartedEvent = false;
     player->lane = 1;
     player->position = (Vector3){LaneX(player->lane), 0.0f, 0.0f};
-    player->size = (Vector3){0.8f, PLAYER_STANDING_HEIGHT, 0.6f};
+    player->size = (Vector3){0.8f, PLAYER_STANDING_HEIGHT, PLAYER_COLLISION_DEPTH};
 }
 
 void UpdatePlayer(Player *player, float dt)
@@ -145,11 +154,13 @@ void UpdatePlayer(Player *player, float dt)
         }
     }
 
-    // 4. 重力與落地：先扣重力速度再移動，低於地面時確實停在 Y = 0 並記錄落地事件。
+    // 4. 重力與落地：用本幀起訖速度的平均值移動（等同先扣重力再乘 dt 的梯形積分），
+    //    最高點與滯空時間接近理論值、不隨幀率明顯偏差；低於地面時停在 Y = 0。
     if (player->position.y > 0.0f || verticalVelocity != 0.0f) {
         float yBefore = player->position.y;
+        float vyBefore = verticalVelocity;
         verticalVelocity -= PLAYER_GRAVITY * dt;
-        player->position.y += verticalVelocity * dt;
+        player->position.y += vyBefore * dt - 0.5f * PLAYER_GRAVITY * dt * dt;
         if (player->position.y <= 0.0f) {
             player->position.y = 0.0f;
             verticalVelocity = 0.0f;
@@ -627,9 +638,20 @@ BoundingBox PlayerBounds(const Player *player)
         return (BoundingBox){{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}};
     }
     // 依呼叫當下的位置與大小計算，不儲存舊盒：換道、跳躍、滑行後都會更新。
+    // 底部直接使用腳底座標 p.y，不往地面以下延伸；跳躍時底部就是離地的腳底高度，
+    // 因此正確越過紙箱頂部（1.2 公尺）需要腳底高於箱頂，碰撞判定與畫面一致。
+    // 深度以身體核心為上限（PLAYER_COLLISION_DEPTH），並以腳底中心為中心前後對稱：
+    // 即使角色以舊的較深 size 建立，書包與擺動腳跟也不會擴大碰撞盒提前勾到箱子。
     Vector3 p = player->position;
     float halfWidth = player->size.x / 2.0f;
-    float halfDepth = player->size.z / 2.0f;
+    float depth = player->size.z;
+    if (depth > PLAYER_COLLISION_DEPTH) {
+        depth = PLAYER_COLLISION_DEPTH;
+    }
+    if (depth < 0.0f) {
+        depth = 0.0f;
+    }
+    float halfDepth = depth / 2.0f;
     return (BoundingBox){
         {p.x - halfWidth, p.y, p.z - halfDepth},
         {p.x + halfWidth, p.y + player->size.y, p.z + halfDepth}
