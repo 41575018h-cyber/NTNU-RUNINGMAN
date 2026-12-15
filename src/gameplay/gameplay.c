@@ -1,4 +1,5 @@
 #include "gameplay.h"
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -48,17 +49,22 @@ typedef struct {
 
 static GameplayState gameplay;
 
+static bool ValidDistance(float distance)
+{
+    return isfinite(distance) && distance >= 0.0f;
+}
+
 static int CalculateScore(float distance, int coins)
 {
-    // 只計完整公尺，避免每幀重複加分。
-    return (int)distance * POINTS_PER_METER + coins * POINTS_PER_COIN;
+    // 先以 double 計算完整公尺及金幣分數，限制範圍後才轉整數。
+    double score = floor((double)distance) * POINTS_PER_METER + (double)coins * POINTS_PER_COIN;
+    return score >= INT_MAX ? INT_MAX : (int)score;
 }
 
 static void UpdateDifficulty(Game *game)
 {
-    int level = 1 + (int)(game->distance / LEVEL_DISTANCE);
     int maxLevel = 1 + (int)((MAX_SPEED - RUN_SPEED) / SPEED_STEP);
-    gameplay.difficulty = (level < maxLevel) ? level : maxLevel;
+    gameplay.difficulty = 1 + (int)fminf(game->distance / LEVEL_DISTANCE, maxLevel - 1);
     game->speed = RUN_SPEED + (gameplay.difficulty - 1) * SPEED_STEP;
 }
 
@@ -75,6 +81,7 @@ void InitGameplay(void)
 
 void ResetGameplay(Game *game)
 {
+    if (!game) return;
     int best = gameplay.stats.best;
     gameplay = (GameplayState){0};
     InitGameplay();
@@ -84,14 +91,15 @@ void ResetGameplay(Game *game)
 
 void UpdateGameplay(Game *game, float dt)
 {
-    if (game->state != GAME_RUNNING || gameplay.finished || !isfinite(game->distance)) {
+    if (!game || game->state != GAME_RUNNING || gameplay.finished ||
+        !ValidDistance(game->distance) || !isfinite(dt) || dt < 0.0f) {
         gameplay.previousCoinMotion.valid = false;
         return;
     }
 
     InitGameplay();
     // 距離由 main 更新；動畫只在遊戲進行時推進，每兩秒轉一圈。
-    if (isfinite(dt) && dt > 0.0f) {
+    if (dt > 0.0f) {
         gameplay.coinSpinTime = fmod(gameplay.coinSpinTime + dt, COIN_SPIN_PERIOD);
     }
     gameplay.stats.score = CalculateScore(game->distance, gameplay.stats.coins);
@@ -100,7 +108,7 @@ void UpdateGameplay(Game *game, float dt)
 
 void GameplayGameOver(Game *game)
 {
-    if (game->state != GAME_RUNNING || gameplay.finished || !isfinite(game->distance)) return;
+    if (!game || game->state != GAME_RUNNING || gameplay.finished || !ValidDistance(game->distance)) return;
 
     InitGameplay();
     // 碰撞可能發生在本幀計分前，結算時使用最新距離。
@@ -124,6 +132,15 @@ static bool ValidBox(BoundingBox box)
     return isfinite(box.min.x) && isfinite(box.max.x) && box.min.x <= box.max.x &&
            isfinite(box.min.y) && isfinite(box.max.y) && box.min.y <= box.max.y &&
            isfinite(box.min.z) && isfinite(box.max.z) && box.min.z <= box.max.z;
+}
+
+static bool ValidObstacles(const BoundingBox *obstacles, int count)
+{
+    if (count < 0 || (count > 0 && !obstacles)) return false;
+    for (int i = 0; i < count; i++) {
+        if (!ValidBox(obstacles[i])) return false;
+    }
+    return true;
 }
 
 bool GameplayOverlaps(BoundingBox playerBox, BoundingBox objectBox)
@@ -162,9 +179,9 @@ static bool ClipOverlapInterval(double startGap, double endGap, double *enter, d
     return *enter <= *exit;
 }
 
-bool GameplaySweepHit(BoundingBox previousPlayerBox, float previousDistance,
-                      BoundingBox currentPlayerBox, float currentDistance,
-                      BoundingBox objectBox, float *hitTime)
+static bool SweepContact(BoundingBox previousPlayerBox, float previousDistance,
+                         BoundingBox currentPlayerBox, float currentDistance,
+                         BoundingBox objectBox, double *hitTime)
 {
     if (!isfinite(previousDistance) || !isfinite(currentDistance) ||
         !ValidBox(previousPlayerBox) || !ValidBox(currentPlayerBox) || !ValidBox(objectBox)) {
@@ -190,8 +207,73 @@ bool GameplaySweepHit(BoundingBox previousPlayerBox, float previousDistance,
         !ClipOverlapInterval(objectBox.max.z - d0 + a.max.z,
                              objectBox.max.z - d1 + b.max.z, &enter, &exit)) return false;
 
-    if (hitTime) *hitTime = (float)enter;
+    *hitTime = enter;
     return true;
+}
+
+bool GameplaySweepHit(BoundingBox previousPlayerBox, float previousDistance,
+                      BoundingBox currentPlayerBox, float currentDistance,
+                      BoundingBox objectBox, float *hitTime)
+{
+    double time;
+    if (!SweepContact(previousPlayerBox, previousDistance, currentPlayerBox, currentDistance,
+                      objectBox, &time)) return false;
+    if (hitTime) *hitTime = (float)time;
+    return true;
+}
+
+static bool ContinuousMotion(const GameplayMotion *motion)
+{
+    return motion->hasPrevious && motion->previousDistance <= motion->currentDistance;
+}
+
+// 金幣和障礙物共用時間基準。非連續移動只能確認終點是否重疊。
+static bool MotionHit(const GameplayMotion *motion, BoundingBox box, double *time)
+{
+    if (ContinuousMotion(motion)) {
+        return SweepContact(motion->previousPlayerBox, motion->previousDistance,
+                            motion->currentPlayerBox, motion->currentDistance, box, time);
+    }
+    *time = 1.0f;
+    return GameplayHitsObstacle(motion->currentPlayerBox, box, motion->currentDistance);
+}
+
+// 公開結果的 float 時間僅供回報，金幣截止時間仍使用原始 double。
+static GameplayObstacleHit FindFirstObstacleHit(const GameplayMotion *motion,
+                                              const BoundingBox *obstacles, int obstacleCount,
+                                              double *exactTime)
+{
+    GameplayObstacleHit first = {.obstacleIndex = -1};
+    if (!motion || !ValidDistance(motion->currentDistance) || !ValidBox(motion->currentPlayerBox) ||
+        (motion->hasPrevious && (!ValidDistance(motion->previousDistance) ||
+                                 !ValidBox(motion->previousPlayerBox))) ||
+        !ValidObstacles(obstacles, obstacleCount)) return first;
+
+    first.valid = true;
+    double firstTime = 0.0;
+    for (int i = 0; i < obstacleCount; i++) {
+        double time;
+        if (!MotionHit(motion, obstacles[i], &time)) continue;
+        if (first.hit && time >= firstTime) continue;
+        first.hit = true;
+        first.obstacleIndex = i;
+        firstTime = time;
+    }
+    if (first.hit) {
+        double end = motion->currentDistance;
+        double start = ContinuousMotion(motion) ? motion->previousDistance : end;
+        if (exactTime) *exactTime = firstTime;
+        first.hitTime = (float)firstTime;
+        // 避免先把時間取成 float，導致剛好整公尺的碰撞少算一公尺。
+        first.hitDistance = (float)(start + (end - start) * firstTime);
+    }
+    return first;
+}
+
+GameplayObstacleHit GameplayFindFirstObstacleHit(const GameplayMotion *motion,
+                                               const BoundingBox *obstacles, int obstacleCount)
+{
+    return FindFirstObstacleHit(motion, obstacles, obstacleCount, NULL);
 }
 
 static BoundingBox CoinBounds(const Coin *coin)
@@ -207,7 +289,7 @@ static BoundingBox CoinBounds(const Coin *coin)
 
 void DrawGameplay(const Game *game)
 {
-    if (game->state == GAME_MENU || !isfinite(game->distance)) return;
+    if (!game || game->state == GAME_MENU || !ValidDistance(game->distance)) return;
 
     // 圓柱軸從 +Z 朝 +X 旋轉，兩端各距中心半個厚度。
     float angle = (float)(gameplay.coinSpinTime / COIN_SPIN_PERIOD) * 2.0f * PI;
@@ -222,7 +304,7 @@ void DrawGameplay(const Game *game)
         Vector3 center = {
             (box.min.x + box.max.x) * 0.5f,
             (box.min.y + box.max.y) * 0.5f,
-            (box.min.z + box.max.z) * 0.5f
+            box.min.z * 0.5f + box.max.z * 0.5f
         };
         Vector3 back = {center.x - dx, center.y, center.z - dz};
         Vector3 front = {center.x + dx, center.y, center.z + dz};
@@ -275,13 +357,8 @@ static int ChooseCoinLane(float first, float last, const BoundingBox *obstacles,
 static void GenerateCoinsAhead(float distance, const BoundingBox *obstacles,
                                int count, float knownThrough)
 {
-    if (count < 0 || (count > 0 && !obstacles) || !isfinite(knownThrough)) return;
     float limit = fminf(distance + COIN_LOOKAHEAD, knownThrough);
     if (limit <= distance) return;
-    // 無效的障礙物資料不能視為前方安全。
-    for (int i = 0; i < count; i++) {
-        if (!ValidBox(obstacles[i])) return;
-    }
 
     // 距離突增或資料延遲時，不補生已錯過或緊貼玩家的金幣。
     if (gameplay.nextCoinDistance < distance + COIN_HALF_SIZE + COIN_MARGIN) {
@@ -317,37 +394,85 @@ static void GenerateCoinsAhead(float distance, const BoundingBox *obstacles,
     }
 }
 
+// 只處理步驟開始時已存在的金幣。即使本幀會死亡，也用原終點算時間，
+// 不可用縮短後的死亡里程搭配完整幀的玩家盒。
+static int ProcessCoinEvents(const GameplayMotion *motion, const double *deathTime)
+{
+    int collected = 0;
+    for (int i = 0; i < MAX_COINS; i++) {
+        Coin *coin = &gameplay.coins[i];
+        if (!coin->active) continue;
+        double time;
+        if (MotionHit(motion, CoinBounds(coin), &time) && (!deathTime || time < *deathTime)) {
+            coin->active = false;
+            collected++;
+            if (gameplay.stats.coins < INT_MAX) gameplay.stats.coins++;
+        } else if (!deathTime && coin->distance <= motion->currentDistance - COIN_RECYCLE) {
+            coin->active = false;
+        }
+    }
+    return collected;
+}
+
 void GameplayUpdateCoins(const Game *game, BoundingBox playerBox,
                          const BoundingBox *obstacles, int obstacleCount, float knownThrough)
 {
     CoinMotion *previous = &gameplay.previousCoinMotion;
-    if (game->state != GAME_RUNNING || gameplay.finished ||
-        !isfinite(game->distance) || !ValidBox(playerBox)) {
+    if (!game || game->state != GAME_RUNNING || gameplay.finished ||
+        !ValidDistance(game->distance) || !ValidBox(playerBox) ||
+        !ValidDistance(knownThrough) || !ValidObstacles(obstacles, obstacleCount)) {
         previous->valid = false;
         return;
     }
     InitGameplay();
-    // 首幀、倒退或疑似傳送只檢查目前位置。里程不變時仍可能換道或跳躍。
-    float moved = game->distance - previous->distance;
-    bool sweep = previous->valid && moved >= 0 && moved <= COIN_MAX_SWEEP_DISTANCE;
-    for (int i = 0; i < MAX_COINS; i++) {
-        Coin *coin = &gameplay.coins[i];
-        if (!coin->active) continue;
-        BoundingBox box = CoinBounds(coin);
-        bool hit = sweep
-            ? GameplaySweepHit(previous->playerBox, previous->distance,
-                               playerBox, game->distance, box, NULL)
-            : GameplayHitsObstacle(playerBox, box, game->distance);
-        // 卡頓時可能一幀內穿過金幣及回收線，先收集再回收。
-        if (hit) {
-            coin->active = false;
-            gameplay.stats.coins++;
-        } else if (coin->distance <= game->distance - COIN_RECYCLE) {
-            coin->active = false;
-        }
-    }
-    // 新生成的金幣不參與剛才的移動；所有舊金幣共用同一份前幀資料。
+    // 舊入口自行推測連續性，保留 12 公尺保護。倒退由 ContinuousMotion 排除。
+    GameplayMotion motion = {
+        .hasPrevious = previous->valid && game->distance - previous->distance <= COIN_MAX_SWEEP_DISTANCE,
+        .previousPlayerBox = previous->playerBox,
+        .previousDistance = previous->distance,
+        .currentPlayerBox = playerBox,
+        .currentDistance = game->distance
+    };
+    ProcessCoinEvents(&motion, NULL);
     GenerateCoinsAhead(game->distance, obstacles, obstacleCount, knownThrough);
     gameplay.stats.score = CalculateScore(game->distance, gameplay.stats.coins);
     *previous = (CoinMotion){true, game->distance, playerBox};
+}
+
+GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMotion *motion,
+                                         const BoundingBox *obstacles, int obstacleCount,
+                                         float knownThrough)
+{
+    GameplayFrameResult result = {.obstacle.obstacleIndex = -1};
+    if (!game || game->state != GAME_RUNNING || gameplay.finished || !motion ||
+        !isfinite(dt) || dt < 0.0f || !ValidDistance(game->speed) ||
+        game->distance != motion->currentDistance || !ValidDistance(knownThrough)) return result;
+
+    double deathTime = 0.0;
+    GameplayObstacleHit first = FindFirstObstacleHit(motion, obstacles, obstacleCount, &deathTime);
+    if (!first.valid) return result;
+
+    // 玩家最前端里程為 distance - min.z。線性移動只需檢查兩端的最大值。
+    double through = (double)motion->currentDistance - motion->currentPlayerBox.min.z;
+    if (ContinuousMotion(motion)) {
+        through = fmax(through, (double)motion->previousDistance - motion->previousPlayerBox.min.z);
+    }
+    if (knownThrough < game->distance || knownThrough < through) return result;
+
+    // 全部驗證完成才提交事件。新入口不讀取或延續舊入口的跨幀歷史。
+    InitGameplay();
+    gameplay.previousCoinMotion.valid = false;
+    result.processed = true;
+    result.obstacle = first;
+    result.coinsCollected = ProcessCoinEvents(motion, first.hit ? &deathTime : NULL);
+    if (first.hit) {
+        game->distance = first.hitDistance;
+        UpdateGameplay(game, (float)(dt * deathTime));
+        GameplayGameOver(game);
+        result.gameOverTriggered = true;
+    } else {
+        GenerateCoinsAhead(game->distance, obstacles, obstacleCount, knownThrough);
+        UpdateGameplay(game, dt);
+    }
+    return result;
 }
