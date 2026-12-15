@@ -82,4 +82,68 @@ GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMot
                                          const BoundingBox *obstacles, int obstacleCount,
                                          float knownThrough);
 
+// 道具版串接契約（待隊長確認）：同一局只選一種更新入口。
+#define GAMEPLAY_MAX_ITEMS 16
+#define GAMEPLAY_MAX_OBSTACLES 48
+
+typedef enum {
+    ITEM_STUDENT_ID, ITEM_CREDIT_MAGNET, ITEM_ENERGY_DRINK,
+    ITEM_PERFECT_EXAM, ITEM_CAMPUS_PASS, ITEM_SCHOLARSHIP, ITEM_TYPE_COUNT
+} GameplayItemType;
+
+typedef struct {
+    unsigned int id;
+    GameplayItemType type;
+    int lane;
+    float distance;  // 固定里程，拾取盒中心高度 1.1 公尺
+} GameplayItem;
+
+typedef struct {
+    double remaining[ITEM_TYPE_COUNT];
+    double duration[ITEM_TYPE_COUNT];
+    int bonusScore;
+    bool passAvailable;
+    float speedMultiplier;
+} GameplayItemStats;
+
+typedef struct {
+    int id;  // 局內唯一正數，不可用陣列索引代替
+    BoundingBox bounds;
+} GameplayObstacle;
+
+typedef struct {
+    BoundingBox previousPlayerBox;
+    BoundingBox currentPlayerBox;
+    double dt;  // 同一連續模擬步驟的秒數，0～1；更長的間隔由主程式拆步
+} GameplayStep;
+
+typedef struct {
+    bool processed;
+    bool fatalHit;
+    bool passConsumed;
+    int shieldBlocks;
+    int fatalObstacleId;
+    int coinsCollected;  // 含獎學金
+    int itemsCollected;
+    GameplayItemType pickups[GAMEPLAY_MAX_ITEMS];  // 依取得順序，供音效及特效使用
+    double elapsed;  // 致命碰撞時只計到首次未被抵擋的接觸
+} GameplayRunResult;
+
+GameplayItemStats GetGameplayItemStats(void);
+// 複製有效道具並回傳複製數量，呼叫端提供 GAMEPLAY_MAX_ITEMS 個位置。
+int GetGameplayItems(GameplayItem items[GAMEPLAY_MAX_ITEMS]);
+
+// 傳入幀初 game->distance，勿預加里程。此入口依難度、飲料分段推進，
+// 成功時直接提交 Game 的里程、速度及死亡結算；不可再呼叫其他更新入口。
+// 快照須涵蓋起點後緣至 knownThrough 的所有固定里程盒（含跨界及待回收者），
+// 至少涵蓋 20.8 m/s 下整步的玩家前緣。未知傳 NAN；NULL、0 表示確定無障礙。
+// processed=false 不改狀態。暫停不推進；恢復重取起點；換局必須 ResetGameplay。
+// 跑酷中 dt=0 僅用 currentPlayerBox 判斷當下拾取與接觸，仍回收、補生及同步速度分數，
+// 不掃過兩盒間路徑、不推進里程、動畫或倒數。新生成物件從下次呼叫才參與判定。
+// 磁鐵取得時立即生效，到期瞬間不再吸取；直接拾取仍有效。致命碰撞優先於金幣。
+// fatalHit 只回報一次，立即 GAME_OVER，清除增益並恢復該里程基礎速度；受擊動畫由主程式呈現。
+GameplayRunResult GameplayProcessRun(Game *game, const GameplayStep *step,
+                                     const GameplayObstacle *obstacles, int count,
+                                     float knownThrough);
+
 #endif
