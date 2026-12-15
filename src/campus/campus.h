@@ -21,28 +21,28 @@ typedef enum {
 } CampusLandmarkType;
 
 typedef enum {
-    OBSTACLE_BOOK_STACK = 0,     // 書本堆
-    OBSTACLE_CARDDBOARD_BOX,     // 紙箱
-    OBSTACLE_TRAFFIC_CONE,       // 交通錐
-    OBSTACLE_CONSTRUCTION_BARRIER, // 校園施工路障
-    OBSTACLE_BICYCLE,            // 腳踏車
-    OBSTACLE_SPORTS_GEAR,        // 體育用品
+    OBSTACLE_BOOK_STACK = 0,          // 書本堆
+    OBSTACLE_CARDBOARD_BOX,           // 紙箱
+    OBSTACLE_TRAFFIC_CONE,            // 交通錐
+    OBSTACLE_CONSTRUCTION_BARRIER,  // 跑道施工路障（可滑行閃避）
+    OBSTACLE_BICYCLE,                 // 腳踏車
+    OBSTACLE_SPORTS_GEAR,             // 體育用品
     OBSTACLE_TYPE_COUNT
 } CampusObstacleKind;
 
 typedef enum {
-    OBSTACLE_ACTION_JUMP = 0,    // 需要跳躍通過
-    OBSTACLE_ACTION_SLIDE        // 需要滑行通過（上方有橫桿/懸空物，底部可滑行）
+    OBSTACLE_ACTION_JUMP = 0,         // 需要跳躍通過
+    OBSTACLE_ACTION_SLIDE             // 需要滑行通過（上方有橫桿/懸空物，底部可滑行）
 } CampusObstacleAction;
 
 typedef struct {
     bool active;
     int id;
-    int lane;                    // -1 (左), 0 (中), 1 (右)
+    int lane;                         // -1 (左), 0 (中), 1 (右)
     float x;
     float y;
     float z;
-    Vector3 halfExtents;         // 碰撞半尺寸
+    Vector3 halfExtents;              // 碰撞半尺寸
     CampusObstacleKind kind;
     CampusObstacleAction action;
     Color mainColor;
