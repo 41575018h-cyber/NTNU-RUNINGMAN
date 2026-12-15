@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "campus.h"
+#include "core/game.h"
 #include "rlgl.h"
 
 static CampusSystem gCampusState;
@@ -590,9 +591,9 @@ void InitCampus(CampusSystem *campus) {
     campus->segmentLength = 48.0f;
     campus->activeSegments = CAMPUS_MAX_CHUNKS;
     campus->laneCount = CAMPUS_LANE_COUNT;
-    campus->laneSpacing = 3.2f;
+    campus->laneSpacing = LANE_WIDTH;
     campus->scrollOffset = 0.0f;
-    campus->trackWidth = 9.6f;
+    campus->trackWidth = campus->laneCount * campus->laneSpacing;
     campus->trackLength = campus->segmentLength * (float)campus->activeSegments;
     campus->recycleBehindDistance = 40.0f;
     campus->viewAheadDistance = 220.0f;
@@ -716,8 +717,14 @@ void DrawCampus(float distance) {
     DrawCampusWithSystem(&gCampusState, gCampusState.scrollOffset);
 }
 
+void UnloadCampus(void) {
+    if (gTexNtnuGateSign.id) UnloadTexture(gTexNtnuGateSign);
+    gTexNtnuGateSign = (Texture2D){0};
+    gGateSignTextureLoaded = false;
+}
+
 float CampusGetLaneX(const CampusSystem *campus, int laneIndex) {
-    float spacing = campus ? campus->laneSpacing : 3.2f;
+    float spacing = campus ? campus->laneSpacing : LANE_WIDTH;
     int clamped = CampusClampLane(laneIndex);
     return (float)clamped * spacing;
 }

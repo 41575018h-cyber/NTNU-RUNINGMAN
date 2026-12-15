@@ -85,6 +85,7 @@ typedef struct {
 
 // 初始化與重置
 void InitCampus(CampusSystem *campus);
+void UnloadCampus(void);
 void CampusResetWorld(CampusSystem *campus, unsigned int seed);
 
 // 場景更新與繪製（相容 main.c 傳入 game.distance）

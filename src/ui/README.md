@@ -1,6 +1,6 @@
 # 師大跑酷 UI 預覽
 
-在專案根目錄執行 `.\src\ui\preview.bat`，會編譯並開啟獨立預覽。正式入口目前只繪製 HUD，模擬事件設在 `preview.c`。
+在專案根目錄執行 `.\src\ui\preview.bat`，會編譯並開啟獨立預覽。下列模擬事件僅供 `preview.c` 使用。正式遊戲請執行 `.\build.bat run`，HUD 會顯示實際遊戲資料。
 
 | 按鍵 | 預覽效果 |
 | --- | --- |
