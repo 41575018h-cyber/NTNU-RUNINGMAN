@@ -34,6 +34,8 @@ void DrawPlayer(const Player *player);
 
 // 依目前位置與大小即時計算碰撞盒，不快取結果，
 // 因此角色移動、跳躍或滑行後呼叫都會得到更新後的 BoundingBox。
+// 碰撞盒底部與腳底（position.y）對齊、不往下突出；前後深度僅包住身體核心
+// （上限 0.44 公尺，以腳底中心為中心），不含書包與擺動腳跟，避免提前勾到箱子。
 BoundingBox PlayerBounds(const Player *player);
 
 // ---- 狀態查詢（NULL 傳入時一律回傳 false／PLAYER_ACTION_IDLE）----
