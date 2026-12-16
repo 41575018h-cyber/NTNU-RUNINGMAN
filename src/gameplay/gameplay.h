@@ -16,8 +16,16 @@ void InitGameplay(void);
 void ResetGameplay(Game *game);
 // 舊入口：輸入無效或非跑酷狀態時中斷金幣移動歷史，不推進玩法。
 void UpdateGameplay(Game *game, float dt);
-// 在 BeginMode3D() 與 EndMode3D() 之間呼叫，只繪製目前有效的金幣。
+// InitWindow 後從專案根目錄分別載入一次；跨局共用，CloseWindow 前釋放。
+bool LoadStudentIdTextures(void);
+void UnloadStudentIdTextures(void);
+bool LoadCampusPassTextures(void);
+void UnloadCampusPassTextures(void);
+// 在 3D 模式內、角色繪製後畫出金幣與道具（學生證、通行證需先載入貼圖）。
+// 玩家特效使用最後提交的玩家盒。獎學金在拾取時入帳，噴發金幣只供繪製，不需另傳 dt。
 void DrawGameplay(const Game *game);
+// 不透明場景及角色畫完後，在同一個 3D 模式內繪製有效的學生證護盾。
+void DrawStudentIdShield(const Game *game, BoundingBox playerBox, Vector3 cameraPosition);
 void GameplayGameOver(Game *game);
 GameplayStats GetGameplayStats(void);
 bool GameplayOverlaps(BoundingBox playerBox, BoundingBox objectBox);
