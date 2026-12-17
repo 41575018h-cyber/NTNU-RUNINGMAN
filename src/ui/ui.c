@@ -14,7 +14,7 @@ static const Color amber = {232, 133, 25, 255};
 typedef enum { ROOT, HELP, RECORDS, SETTINGS, CREDITS } Page;
 typedef enum {
     NONE, START, HELP_PAGE, BEST_PAGE, SETTINGS_PAGE, TEAM_PAGE, QUIT, BACK,
-    PAUSE, RESUME, RESTART, HOME, MUSIC_DOWN, MUSIC_UP, FX_DOWN, FX_UP,
+    PAUSE, RESUME, RESTART, HOME, CONTROLS_TAB, ITEMS_TAB,
     MUTE, RELOAD_BGM, BUTTON_COUNT
 } ButtonId;
 
@@ -26,6 +26,8 @@ typedef struct {
 } Button;
 
 static Page page;
+static bool itemsTab;
+static int dragging = -1, hotSlider = -1;
 static UIStats stats;
 static UIVolume volume = {70, 80, false};
 static Font chinese;
@@ -56,7 +58,21 @@ static float push[BUTTON_COUNT];
 static GameState previous;
 static UIAction pending;
 static float countdown, goTime, transition;
-static float pulse[2], recordTime, itemFraction;
+static float pulse[2], recordTime, coinCooldown;
+static Texture2D itemAtlas;
+typedef struct {
+    float pop, fade;
+    bool broken;
+} ItemAnimation;
+typedef struct {
+    GameplayItemStats stats;
+    ItemAnimation slots[ITEM_TYPE_COUNT];
+    GameplayItemType notices[GAMEPLAY_MAX_ITEMS];
+    int head, count;
+    float noticeTime, prizeTime, phase;
+} ItemDisplay;
+static ItemDisplay hud;
+static const float noticeLength = 1.35f, fadeLength = 0.34f;
 static int bestBeforeRun;
 static UIStats finalStats;
 static float resultTime;
@@ -66,10 +82,16 @@ enum { PANEL_WIDTH = 480, PANEL_HEIGHT = 576 };
 // 原創合成音：首頁用木琴分解和弦，跑酷改用切分旋律與低鼓。
 enum { RATE = 24000 };
 typedef enum {
-    CLICK, TICK, GO_SOUND, JUMP, SLIDE, COIN, PICKUP, HIT, FINISH, FANFARE, SOUND_COUNT
+    CLICK, TICK, GO_SOUND, JUMP, SLIDE, COIN, PICKUP, HIT, FINISH, FANFARE,
+    PROTECT, PULL, DASH, SUCCESS, SHIELD, REWARD, BREAK_SHIELD, SOUND_COUNT
 } Cue;
 static Sound sounds[SOUND_COUNT];
 static AudioStream tracks[2];
+static AudioStream wind;
+// 音樂與風聲共用衝刺強度，玩家設定值獨立保留。
+static const float duckLevel = 0.40f, duckIn = 0.30f, duckOut = 0.60f, windGain = 0.58f;
+static float boostMix;
+static bool windPlaying;
 static bool ownDevice;
 static int activeTrack = -1;
 
@@ -152,39 +174,142 @@ static void FillTrack(void *buffer, unsigned int frames, int run)
 static void MenuMusic(void *out, unsigned int n) { FillTrack(out, n, 0); }
 static void RunMusic(void *out, unsigned int n) { FillTrack(out, n, 1); }
 
+// 不使用遊戲亂數。兩級低通消除嘶聲，扣掉緩慢漂移的低頻。
+typedef struct {
+    unsigned seed;
+    float a, b, low;
+} Air;
+
+static float AirSample(Air *air, float cutoff)
+{
+    air->seed = air->seed * 1664525u + 1013904223u;
+    float noise = (air->seed >> 8) / 8388608.0f - 1;
+    air->a += cutoff * (noise - air->a);
+    air->b += cutoff * (air->a - air->b);
+    air->low += 0.024f * (air->b - air->low);
+    return air->b - air->low;
+}
+
+static void WindStream(void *out, unsigned int frames)
+{
+    // 回呼只持有自己的濾波器，音量與啟停全部由主執行緒控制。
+    static Air air;
+    static unsigned cursor;
+    float *samples = out;
+    for (unsigned i = 0; i < frames; i++) {
+        float phase = 2 * PI * cursor / (RATE * 7);
+        float gust = 0.32f + 0.06f * sinf(phase * 5) + 0.04f * sinf(phase * 13);
+        samples[i] = AirSample(&air, 0.16f) * gust;
+        cursor = (cursor + 1) % (RATE * 7);
+    }
+}
+
+static float Chime(float t, float Hz, float decay)
+{
+    if (t < 0) return 0;
+    float a = 2 * PI * Hz * t;
+    float ring = expf(-decay * t);
+    return fminf(1, t * 140) * ring * (sinf(a) + 0.18f * ring * sinf(2.01f * a));
+}
+
+static float SpecialSample(Cue cue, float t, float u, Air *air)
+{
+    float env = fminf(1, u * 12) * (1 - u);
+    switch (cue) {
+        case SLIDE: {
+            float shoe = 0.12f + 0.04f * sinf(2 * PI * 32 * t);
+            float rush = AirSample(air, 0.29f - 0.16f * u);
+            return env * (0.53f * rush + shoe * (air->a - air->b));
+        }
+        case PICKUP:
+            return 0.16f * (Chime(t, 523, 10) + Chime(t - .078f, 659, 10)
+                         + Chime(t - .156f, 784, 9) + Chime(t - .24f, 1047, 7)
+                         + .45f * Chime(t - .32f, 1319, 9));
+        case DASH:
+            return env * (0.41f * AirSample(air, .10f + .22f * u)
+                        + .082f * sinf(2 * PI * t * (105 + 180 * u)));
+        case REWARD: {
+            float sum = 0;
+            for (int i = 0; i < 7; i++)
+                sum += Chime(t - .07f * i, 790 + (i * 167 % 450), 26);
+            return .105f * sum;
+        }
+        case PROTECT: return .10f * (Chime(t, 262, 5) + Chime(t - .11f, 392, 6));
+        case PULL: return .13f * env * sinf(2 * PI * t * (184 + 100 * u) + 1.5f * sinf(32 * t));
+        case SUCCESS: return .11f * (Chime(t - .12f, 392, 9) + Chime(t - .26f, 523, 8));
+        case SHIELD: return .10f * (Chime(t, 330, 6) + Chime(t - .08f, 494, 6));
+        case BREAK_SHIELD: return .13f * (Chime(t, 494, 9) + Chime(t - .095f, 294, 7))
+                                + .22f * env * AirSample(air, .19f);
+        default: return 0;
+    }
+}
+
 static Sound MakeSound(Cue cue)
 {
     // 起音頻率、每段滑音幅度、每段毫秒數。
     static const struct { int note[6], sweep, ms; } motif[SOUND_COUNT] = {
         {{800}, 350, 65}, {{660}, 0, 145}, {{880, 1320}, 0, 160},
-        {{340}, 740, 250}, {{740}, -620, 330}, {{988, 1480}, 0, 90},
-        {{523, 659, 784, 1047}, 0, 95}, {{165}, -115, 260},
-        {{523, 440, 392, 262}, -35, 180}, {{523, 659, 784, 1047, 1320, 1568}, 0, 155}
+        {{340}, 740, 250}, {{0}, 0, 330}, {{988, 1480}, 0, 90},
+        {{0}, 0, 710}, {{165}, -115, 260},
+        {{523, 440, 392, 262}, -35, 180}, {{523, 659, 784, 1047, 1320, 1568}, 0, 155},
+        [PROTECT] = {{0}, 0, 680}, [PULL] = {{0}, 0, 400}, [DASH] = {{0}, 0, 460},
+        [SUCCESS] = {{0}, 0, 650}, [SHIELD] = {{0}, 0, 600}, [REWARD] = {{0}, 0, 610},
+        [BREAK_SHIELD] = {{0}, 0, 490}
     };
     static short pcm[RATE];
     int n = 0, length = RATE * motif[cue].ms / 1000;
+    if (!motif[cue].note[0]) {
+        Air air = {.seed = (unsigned)cue};
+        for (; n < length; n++) {
+            float u = (float)n / length;
+            float sample = SpecialSample(cue, (float)n / RATE, u, &air);
+            pcm[n] = (short)(30000 * fmaxf(-1, fminf(1, sample)) * fminf(1, (1-u)*12));
+        }
+    }
     for (int k = 0; k < 6 && motif[cue].note[k]; k++) {
         for (int i = 0; i < length && n < RATE; i++) {
             float u = (float)i / length;
             float a = 2 * PI * i / RATE * (motif[cue].note[k] + motif[cue].sweep * u / 2);
             float tone = sinf(a) + 0.25f * sinf(2 * a);
-            if (cue == HIT || cue == SLIDE) tone += 0.5f * sinf(7 * a + 8 * sinf(13 * a));
-            pcm[n++] = (short)(11500 * tone * fminf(1, 50 * u) * (1 - u));
+            if (cue == HIT) tone += 0.5f * sinf(7 * a + 8 * sinf(13 * a));
+            pcm[n++] = (short)((cue == COIN ? 6700 : 11500) * tone * fminf(1, 50 * u) * (1 - u));
         }
     }
     return LoadSoundFromWave((Wave){n, RATE, 16, 1, pcm});
 }
 
-static void ApplyVolume(void)
+static void ApplyMix(void)
 {
-    float music = volume.muted ? 0 : volume.music / 100.0f;
+    float music = volume.muted ? 0 : (volume.music / 100.0f) * (1 - (1 - duckLevel) * boostMix);
     float fx = volume.muted ? 0 : volume.effects / 100.0f;
     for (int i = 0; i < 2; i++)
         if (IsAudioStreamValid(tracks[i])) SetAudioStreamVolume(tracks[i], music);
     for (int i = 0; i < SONG_COUNT; i++)
         if (IsMusicValid(songs[i].music)) SetMusicVolume(songs[i].music, music);
+    if (IsAudioStreamValid(wind)) SetAudioStreamVolume(wind, fx * windGain * boostMix);
+}
+
+static void ApplyVolume(void)
+{
+    ApplyMix();
+    float fx = volume.muted ? 0 : volume.effects / 100.0f;
     for (int i = 0; i < SOUND_COUNT; i++)
         if (IsSoundValid(sounds[i])) SetSoundVolume(sounds[i], fx);
+}
+
+static void UpdateBoost(GameState state, bool active, float dt)
+{
+    float old = boostMix;
+    if (state == GAME_RUNNING) {
+        boostMix = active ? fminf(1, boostMix + dt / duckIn) : fmaxf(0, boostMix - dt / duckOut);
+    } else if (state != GAME_PAUSED) boostMix = 0;
+    if (old != boostMix) ApplyMix();
+    bool play = state == GAME_RUNNING && boostMix > 0 && IsAudioStreamValid(wind);
+    if (play != windPlaying) {
+        if (play) PlayAudioStream(wind);
+        else StopAudioStream(wind);
+        windPlaying = play;
+    }
 }
 
 static void PlayCue(Cue cue)
@@ -197,7 +322,6 @@ void NotifyUI(UIEvent event)
     switch (event) {
         case UI_JUMP: PlayCue(JUMP); break;
         case UI_SLIDE: PlayCue(SLIDE); break;
-        case UI_PICKUP: PlayCue(PICKUP); break;
         case UI_HIT: PlayCue(HIT); break;
     }
 }
@@ -244,30 +368,68 @@ static const char *zh[] = {
     "師大跑酷", "開始遊戲", "操作說明", "最高紀錄", "設定", "離開遊戲",
     "返回", "暫停", "繼續遊戲", "重新開始", "返回首頁", "再玩一次",
     "遊戲結束", "分數", "金幣", "道具", "音樂", "音效", "新紀錄！",
-    "避開障礙物，沿途收集金幣", "A/D 換道、W 或空白鍵跳躍、S 滑行",
-    "右上角按鈕或 P 鍵可暫停", "M 靜音 / Esc 離開遊戲", "靜音", "解除靜音",
+    "避開障礙物，沿途收集金幣與道具", "基本操作", "六大道具與技能", "靜音", "解除靜音",
     "製作團隊", "隊長｜介面、音樂與音效", "角色組｜跑者與動作動畫",
     "校園組｜師大地景與跑道", "玩法組｜計分、碰撞與道具", "字型：粉圓",
-    "重載配樂 F5", "首頁", "跑酷", "內建", "專屬", "共用", "師大校園風景"
+    "重載配樂 F5", "首頁", "跑酷", "內建", "專屬", "共用", "師大校園風景",
+    "左右換道", "跳躍", "滑鏟 / 空中快速落地", "暫停 / 繼續（或點右上角按鈕）",
+    "靜音 / 恢復", "重載配樂", "切換首頁背景", "畫質：低 / 中 / 高 / 極高", "自動畫質", "離開遊戲",
+    "獲得%s！", "已抵擋碰撞", "金幣 +10", "×2"
 };
 static const char *en[] = {
     "CAMPUS DASH", "START RUN", "HOW TO PLAY", "BEST SCORE", "SETTINGS", "EXIT",
     "BACK", "PAUSED", "RESUME", "RESTART", "MAIN MENU", "PLAY AGAIN",
     "GAME OVER", "SCORE", "COINS", "ITEM", "MUSIC", "SFX", "NEW RECORD!",
     "Dodge obstacles and collect coins.",
-    "A/D: move, W/Space: jump, S: slide",
-    "Click pause or press P to pause.", "M to mute / Esc to exit", "MUTE", "UNMUTE",
+    "Controls", "Power-ups", "MUTE", "UNMUTE",
     "CREDITS", "Lead / UI, music and sound", "Player / Runner and animation",
     "Campus / NTNU scenery and track", "Gameplay / Score, collisions and items", "Font: jf open huninn",
-    "RELOAD F5", "Menu", "Run", "Built-in", "Custom", "Shared", "NTNU Campus"
+    "RELOAD F5", "Menu", "Run", "Built-in", "Custom", "Shared", "NTNU Campus",
+    "Switch lanes", "Jump", "Slide / fast fall", "Pause / resume (or click pause)",
+    "Mute / unmute", "Reload music", "Next menu scene", "Low / Medium / High / Ultra", "Auto quality", "Exit",
+    "Got %s!", "Hit blocked", "+10 coins", "x2"
 };
 typedef enum {
     TITLE, PLAY, GUIDE, BEST, OPTIONS, EXIT_GAME, RETURN_PAGE, PAUSED,
     CONTINUE_RUN, RESET_RUN, MENU, AGAIN, OVER, SCORE, COINS, ITEM,
-    MUSIC, EFFECTS, NEW_BEST, GOAL, MOVES, PAUSE_HINT, EXIT_HINT, SILENCE, UNMUTE,
+    MUSIC, EFFECTS, NEW_BEST, GOAL, CONTROLS, POWERUPS, SILENCE, UNMUTE,
     TEAM, LEAD_ROLE, PLAYER_ROLE, CAMPUS_ROLE, GAMEPLAY_ROLE, TYPEFACE,
-    RELOAD_LABEL, MENU_LABEL, RUN_LABEL, BUILTIN, CUSTOM, SHARED, SCENERY, CAPTION_COUNT
+    RELOAD_LABEL, MENU_LABEL, RUN_LABEL, BUILTIN, CUSTOM, SHARED, SCENERY,
+    CHANGE_LANE, JUMP_KEY, SLIDE_KEY, PAUSE_KEY, MUTE_KEY, RELOAD_KEY, GALLERY_KEY,
+    QUALITY_KEY, AUTO_KEY, EXIT_KEY, GOT_ITEM, BLOCKED, PLUS_TEN, DOUBLE_SCORE, CAPTION_COUNT
 } Caption;
+
+// 圖集按 GameplayItemType 排列；名稱、狀態與說明由 HUD 和教學共用。
+typedef struct {
+    Color accent;
+    Cue cue;
+    const char *zh[4], *en[4];
+} ItemInfo;
+static const ItemInfo itemInfo[ITEM_TYPE_COUNT] = {
+    [ITEM_STUDENT_ID] = {{255,221,114,255}, PROTECT,
+        {"師大學生證", "限時無敵", "在有效期間內獲得無敵效果。", "可抵擋多次碰撞。"},
+        {"Student ID", "Invincible", "Blocks every collision", "while active."}},
+    [ITEM_CREDIT_MAGNET] = {{91,217,255,255}, PULL,
+        {"學分磁鐵", "吸引金幣", "在有效期間內自動吸引", "附近的金幣。"},
+        {"Credit Magnet", "Coin magnet", "Automatically attracts", "nearby coins."}},
+    [ITEM_ENERGY_DRINK] = {{255,168,65,255}, DASH,
+        {"能量飲料", "衝刺加速", "短時間提升跑者速度，", "進入高速衝刺狀態。"},
+        {"Energy Drink", "Sprint", "Temporarily increases", "your running speed."}},
+    [ITEM_PERFECT_EXAM] = {{255,137,147,255}, SUCCESS,
+        {"滿分考卷", "雙倍分數", "在有效期間內獲得雙倍分數。", "里程與金幣得分都加倍。"},
+        {"Perfect Exam", "Double score", "Doubles points from", "distance and coins."}},
+    [ITEM_CAMPUS_PASS] = {{101,245,205,255}, SHIELD,
+        {"校園通行證", "抵擋一次碰撞", "10 秒內提供一次碰撞保護，", "抵擋成功後消耗。"},
+        {"Campus Pass", "Block one hit", "Blocks one hit within", "10 seconds, then breaks."}},
+    [ITEM_SCHOLARSHIP] = {{255,201,61,255}, REWARD,
+        {"幸運獎學金", "獲得 10 枚金幣", "取得後立即增加 10 枚金幣。", ""},
+        {"Lucky Scholarship", "Get 10 coins", "Adds 10 coins instantly.", ""}}
+};
+
+static const char *ItemText(GameplayItemType type, int line)
+{
+    return chinese.texture.id ? itemInfo[type].zh[line] : itemInfo[type].en[line];
+}
 
 static const char *Text(Caption id)
 {
@@ -322,6 +484,15 @@ static void LoadGallery(void)
 
 void UnloadUI(void)
 {
+    if (itemAtlas.id) UnloadTexture(itemAtlas);
+    itemAtlas = (Texture2D){0};
+    if (IsAudioStreamValid(wind)) {
+        StopAudioStream(wind);
+        UnloadAudioStream(wind);
+    }
+    wind = (AudioStream){0};
+    boostMix = 0;
+    windPlaying = false;
     if (resultPanel.id) UnloadRenderTexture(resultPanel);
     resultPanel = (RenderTexture2D){0};
     for (int i = 0; i < GROUPS; i++) {
@@ -352,12 +523,19 @@ void InitUI(void)
 {
     UnloadUI();
     LoadGallery();
+    itemAtlas = LoadTexture("assets/ui/powerups.png");
+    if (IsTextureValid(itemAtlas)) {
+        GenTextureMipmaps(&itemAtlas);
+        SetTextureFilter(itemAtlas, TEXTURE_FILTER_TRILINEAR);
+    }
     if (!IsAudioDeviceReady()) {
         InitAudioDevice();
         ownDevice = IsAudioDeviceReady();
     }
     if (IsAudioDeviceReady()) {
         for (int i = 0; i < SOUND_COUNT; i++) sounds[i] = MakeSound((Cue)i);
+        wind = LoadAudioStream(RATE, 32, 1);
+        if (IsAudioStreamValid(wind)) SetAudioStreamCallback(wind, WindStream);
         for (int i = 0; i < 2; i++) {
             tracks[i] = LoadAudioStream(RATE, 32, 1);
             if (IsAudioStreamValid(tracks[i]))
@@ -369,7 +547,9 @@ void InitUI(void)
     previous = GAME_MENU;
     pending = UI_NONE;
     countdown = goTime = transition = resultTime = 0;
-    pulse[0] = pulse[1] = recordTime = itemFraction = 0;
+    pulse[0] = pulse[1] = recordTime = coinCooldown = 0;
+    hud = (ItemDisplay){0};
+    dragging = hotSlider = -1;
     page = ROOT;
     pressed = NONE;
     stats = (UIStats){0};
@@ -379,11 +559,12 @@ void InitUI(void)
 
     const char *path = "assets/ui/TraditionalChinese.ttf";
     if (!FileExists(path)) return;
-    int chars[384];
+    int chars[512];
     int count = 0;
     for (int c = 32; c <= 126; c++) chars[count++] = c;
-    for (int i = 0; i < CAPTION_COUNT; i++) {
-        const char *s = zh[i];
+    for (int i = 0; i < CAPTION_COUNT + ITEM_TYPE_COUNT * 4; i++) {
+        int k = i - CAPTION_COUNT;
+        const char *s = k < 0 ? zh[i] : itemInfo[k / 4].zh[k % 4];
         while (*s) {
             int bytes;
             int code = GetCodepointNext(s, &bytes);
@@ -391,7 +572,7 @@ void InitUI(void)
             int j = 0;
             while (j < count && chars[j] != code) j++;
             if (j == count) {
-                if (count == 384) return;
+                if (count == 512) return;
                 chars[count++] = code;
             }
         }
@@ -420,17 +601,74 @@ void SetUIStats(UIStats value)
     // 玩法可能已把 best 更新為本局分數，須用開局時的紀錄排除平手。
     value.newRecord = value.newRecord && value.score > bestBeforeRun;
     if (value.score > stats.score && pulse[0] <= 0) pulse[0] = 0.32f;
-    if (value.coins > stats.coins) {
-        pulse[1] = 0.32f;
+    if (value.coins > stats.coins && coinCooldown <= 0) {
+        if (pulse[1] <= 0) pulse[1] = 0.32f;
         PlayCue(COIN);
+        coinCooldown = 0.095f;
     }
-    if (value.newRecord && !stats.newRecord) recordTime = 2;
+    if (bestBeforeRun > 0 && stats.score <= bestBeforeRun && value.score > bestBeforeRun)
+        recordTime = 1.65f;
     stats = value;
 }
 
-void SetUIItemTime(float remaining, float duration)
+static void Pickup(GameplayItemType type, bool startedSprint)
 {
-    itemFraction = duration > 0 ? fminf(1, fmaxf(0, remaining / duration)) : 0;
+    hud.slots[type] = (ItemAnimation){.pop = .38f};
+    if (hud.count < GAMEPLAY_MAX_ITEMS) {
+        int next = (hud.head + hud.count) % GAMEPLAY_MAX_ITEMS;
+        hud.notices[next] = type;
+        if (!hud.count) hud.noticeTime = noticeLength;
+        hud.count++;
+    }
+    if (type == ITEM_SCHOLARSHIP) {
+        hud.prizeTime = 1.15f;
+        pulse[1] = .32f;
+        coinCooldown = .18f; // 獎勵已含金幣聲，不再從同幀的金幣差值重播。
+    }
+    if (type != ITEM_ENERGY_DRINK || startedSprint) PlayCue(itemInfo[type].cue);
+}
+
+void SetUIItems(GameState state, const GameplayItemStats *items,
+                const GameplayRunResult *events, float dt)
+{
+    if (!items || pending != UI_NONE || state == GAME_MENU || state == GAME_OVER) {
+        if (events && events->itemsCollected) PlayCue(PICKUP);
+        hud = (ItemDisplay){0};
+        coinCooldown = 0;
+        UpdateBoost(GAME_MENU, false, 0);
+        return;
+    }
+    bool sprinting = items->speedMultiplier > 1 && items->remaining[ITEM_ENERGY_DRINK] > 0;
+    bool startedSprint = sprinting && hud.stats.speedMultiplier <= 1;
+    UpdateBoost(state, sprinting, dt);
+    if (state != GAME_RUNNING) return;
+
+    // 只推進演出，不自行倒數技能時間。上一幀仍有效才啟動退場。
+    hud.phase = fmodf(hud.phase + dt, 10);
+    hud.prizeTime = fmaxf(0, hud.prizeTime - dt);
+    coinCooldown = fmaxf(0, coinCooldown - dt);
+    if (hud.count && (hud.noticeTime -= dt) <= 0) {
+        hud.head = (hud.head + 1) % GAMEPLAY_MAX_ITEMS;
+        hud.count--;
+        hud.noticeTime = noticeLength;
+    }
+    for (int i = 0; i < ITEM_TYPE_COUNT; i++) {
+        ItemAnimation *slot = &hud.slots[i];
+        slot->pop = fmaxf(0, slot->pop - dt);
+        slot->fade = fmaxf(0, slot->fade - dt);
+        if (hud.stats.remaining[i] > 0 && items->remaining[i] <= 0)
+            *slot = (ItemAnimation){.fade = fadeLength};
+    }
+    hud.stats = *items;
+    if (!events) return;
+    // 同步拾取共用一聲提示；每一個道具仍各自入列。
+    if (events->itemsCollected) PlayCue(PICKUP);
+    for (int i = 0; i < events->itemsCollected; i++) Pickup(events->pickups[i], startedSprint);
+    if (events->passConsumed) {
+        if (!items->passAvailable)
+            hud.slots[ITEM_CAMPUS_PASS] = (ItemAnimation){.fade = fadeLength, .broken = true};
+        PlayCue(BREAK_SHIELD);
+    }
 }
 UIVolume GetUIVolume(void) { return volume; }
 
@@ -664,6 +902,10 @@ static int Buttons(GameState state, float right, float top, Button *buttons)
         buttons[n++] = Row(SETTINGS_PAGE, 511, OPTIONS, cream);
         buttons[n++] = (Button){TEAM_PAGE, {-165, 585, 157, 54}, Text(TEAM), cream};
         buttons[n++] = (Button){QUIT, {8, 585, 157, 54}, Text(EXIT_GAME), red};
+    } else if (state == GAME_MENU && page == HELP) {
+        buttons[n++] = (Button){CONTROLS_TAB, {-218, 71, 207, 43}, Text(CONTROLS), itemsTab ? cream : gold};
+        buttons[n++] = (Button){ITEMS_TAB, {11, 71, 207, 43}, Text(POWERUPS), itemsTab ? gold : cream};
+        buttons[n++] = Row(BACK, 612, RETURN_PAGE, gold);
     } else if (state == GAME_MENU) {
         buttons[n++] = Row(BACK, 513, RETURN_PAGE, gold);
     } else if (state == GAME_PAUSED) {
@@ -676,10 +918,6 @@ static int Buttons(GameState state, float right, float top, Button *buttons)
     }
     if (state == GAME_PAUSED || (state == GAME_MENU && page == SETTINGS)) {
         float y = state == GAME_PAUSED ? 453 : 292;
-        buttons[n++] = (Button){MUSIC_DOWN, {0, y, 44, 44}, "-", cream};
-        buttons[n++] = (Button){MUSIC_UP, {121, y, 44, 44}, "+", gold};
-        buttons[n++] = (Button){FX_DOWN, {0, y + 68, 44, 44}, "-", cream};
-        buttons[n++] = (Button){FX_UP, {121, y + 68, 44, 44}, "+", gold};
         buttons[n++] = (Button){MUTE, {-149, y + 125, 140, 32},
                                 Text(volume.muted ? UNMUTE : SILENCE), volume.muted ? gold : cream};
         buttons[n++] = (Button){RELOAD_BGM, {9, y + 125, 140, 32}, Text(RELOAD_LABEL), cream};
@@ -702,7 +940,7 @@ static UIAction Activate(ButtonId id)
 {
     if (id == NONE) return UI_NONE;
     if (id == MUTE) volume.muted = !volume.muted;
-    if (id < MUSIC_DOWN) PlayCue(CLICK);
+    if (id < MUTE) PlayCue(CLICK);
     switch (id) {
         case START:
         case RESTART:
@@ -718,15 +956,13 @@ static UIAction Activate(ButtonId id)
             ResetResults();
             return UI_HOME;
         case QUIT: return UI_QUIT;
-        case HELP_PAGE: page = HELP; transition = 1; break;
+        case HELP_PAGE: page = HELP; itemsTab = false; transition = 1; break;
+        case CONTROLS_TAB: itemsTab = false; break;
+        case ITEMS_TAB: itemsTab = true; break;
         case BEST_PAGE: page = RECORDS; transition = 1; break;
         case SETTINGS_PAGE: page = SETTINGS; transition = 1; break;
         case TEAM_PAGE: page = CREDITS; transition = 1; break;
         case BACK: page = ROOT; transition = 1; break;
-        case MUSIC_DOWN: if (volume.music > 0) volume.music -= 10; break;
-        case MUSIC_UP: if (volume.music < 100) volume.music += 10; break;
-        case FX_DOWN: if (volume.effects > 0) volume.effects -= 10; break;
-        case FX_UP: if (volume.effects < 100) volume.effects += 10; break;
         case RELOAD_BGM:
             StopTrack();
             FreeSongs();
@@ -736,11 +972,46 @@ static UIAction Activate(ButtonId id)
         case NONE:
         case BUTTON_COUNT: break;
     }
-    if (id >= MUSIC_DOWN) {
+    if (id >= MUTE) {
         ApplyVolume();
         PlayCue(CLICK);
     }
     return UI_NONE;
+}
+
+// 點擊、拖曳與繪製共用虛擬座標；拖出軌道仍由起始滑桿接收。
+static Rectangle Slider(GameState state, int index)
+{
+    return (Rectangle){-92, (state == GAME_PAUSED ? 475 : 314) + 68 * index, 198, 10};
+}
+
+static bool UpdateSliders(GameState state, Vector2 mouse)
+{
+    hotSlider = -1;
+    if (!(state == GAME_PAUSED || (state == GAME_MENU && page == SETTINGS))) {
+        dragging = -1;
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        Rectangle bar = Slider(state, i);
+        Rectangle hit = {bar.x - 13, bar.y - 20, bar.width + 26, 40};
+        if (CheckCollisionPointRec(mouse, hit)) hotSlider = i;
+    }
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) dragging = hotSlider;
+    if (dragging < 0) return false;
+    pressed = NONE;
+    Rectangle bar = Slider(state, dragging);
+    int *setting = dragging ? &volume.effects : &volume.music;
+    int value = (int)roundf(100 * fminf(1, fmaxf(0, (mouse.x - bar.x) / bar.width)));
+    if (*setting != value) {
+        *setting = value;
+        ApplyVolume();
+    }
+    if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
+        if (dragging == 1 && IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) PlayCue(COIN);
+        dragging = -1;
+    }
+    return true;
 }
 
 UIAction UpdateUI(const Game *game, float dt)
@@ -758,7 +1029,7 @@ UIAction UpdateUI(const Game *game, float dt)
         pending = UI_NONE;
         previous = GAME_RUNNING;
         goTime = 0.7f;
-        pulse[0] = pulse[1] = recordTime = itemFraction = 0;
+        pulse[0] = pulse[1] = recordTime = 0;
         SwitchTrack(GAME_RUNNING);
         PlayCue(GO_SOUND);
         return action;
@@ -781,6 +1052,7 @@ UIAction UpdateUI(const Game *game, float dt)
         if (game->state != GAME_RUNNING) transition = 1;
         page = ROOT;
         pressed = NONE;
+        hotSlider = dragging = -1;
         previous = game->state;
     }
     if (game->state == GAME_OVER) resultTime += dt;
@@ -799,6 +1071,7 @@ UIAction UpdateUI(const Game *game, float dt)
         UpdateGallery(dt, camera, edge);
     camera = MenuCamera(camera, game->state);
     Vector2 mouse = GetScreenToWorld2D(GetMousePosition(), camera);
+    if (UpdateSliders(game->state, mouse)) return UI_NONE;
     Button buttons[BUTTON_COUNT];
     int n = Buttons(game->state, -edge.x, edge.y, buttons);
     ButtonId hit = NONE;
@@ -856,7 +1129,7 @@ static void DrawButton(Button b, bool result)
         DrawRectangleRounded((Rectangle){x + 3, y - 13, 9, 26}, 0.6f, 6, ink);
     } else {
         Color color = danger ? WHITE : ink;
-        bool small = b.id == MUTE || b.id == RELOAD_BGM;
+        bool small = b.id == MUTE || b.id == RELOAD_BGM || b.id == CONTROLS_TAB || b.id == ITEMS_TAB;
         bool compact = b.id == QUIT || b.id == TEAM_PAGE || small;
         if (r.width > 100 && !compact) {
             float cx = r.x + 32;
@@ -900,12 +1173,26 @@ static void DrawButton(Button b, bool result)
     }
 }
 
-static void DrawVolume(float y)
+static void DrawVolume(GameState state)
 {
-    Label(Text(MUSIC), -95, y, 24, 142, cream);
-    Label(Text(EFFECTS), -95, y + 68, 24, 142, cream);
-    Label(TextFormat("%d", volume.music), 82, y, 24, 66, gold);
-    Label(TextFormat("%d", volume.effects), 82, y + 68, 24, 66, gold);
+    for (int i = 0; i < 2; i++) {
+        Rectangle bar = Slider(state, i);
+        int value = i ? volume.effects : volume.music;
+        float y = bar.y;
+        bar.y -= bar.height / 2;
+        float fill = bar.width * value / 100;
+        Vector2 thumb = {bar.x + fill, y};
+        bool hot = dragging == i || hotSlider == i;
+        Color color = volume.muted ? (Color){159,182,206,255} : gold;
+        Label(Text(i ? EFFECTS : MUSIC), -152, y, 22, 78, cream);
+        Label(TextFormat("%d%%", value), 157, y, 22, 71, color);
+        DrawRectangleRounded(bar, 1, 10, blue);
+        bar.width = fill;
+        if (fill > 0) DrawRectangleRounded(bar, 1, 10, color);
+        DrawCircleV(thumb, hot ? 20 : 15, Fade(color, hot ? .27f : .13f));
+        DrawCircleV(thumb, dragging == i ? 13 : 11, cream);
+        DrawCircleV(thumb, hot ? 8 : 6, dragging == i ? red : color);
+    }
 }
 
 static void ClockTower(float x)
@@ -1011,7 +1298,65 @@ static void Wordmark(void)
     }
 }
 
-static void DrawMenu(void)
+static void ItemIcon(GameplayItemType type, float x, float y, float size, float alpha)
+{
+    if (!itemAtlas.id) {
+        Label(ItemText(type, 0), x, y, size * .22f, size, Fade(WHITE, alpha));
+        return;
+    }
+    float cell = itemAtlas.width / 3.0f;
+    Rectangle source = {(type % 3) * cell, (type / 3) * cell, cell, cell};
+    Rectangle target = {x - size / 2, y - size / 2, size, size};
+    DrawTexturePro(itemAtlas, source, target, (Vector2){0}, 0, Fade(WHITE, alpha));
+}
+
+static void DrawItemGuide(float width)
+{
+    float w = (width - 52) / 3;
+    for (int i = 0; i < ITEM_TYPE_COUNT; i++) {
+        float x = (i % 3 - 1) * (w + 10), y = 139 + (i / 3) * 230;
+        Color accent = itemInfo[i].accent;
+        Rectangle card = {x - w/2, y, w, 218};
+        DrawRectangleRounded(card, .16f, 10, (Color){27,58,103,255});
+        DrawRectangleRoundedLinesEx(card, .16f, 10, 1.6f, Fade(accent, .7f));
+        DrawCircleV((Vector2){x, y + 55}, 46, Fade(accent, .09f));
+        DrawCircleV((Vector2){x, y + 55}, 37, Fade(accent, .07f));
+        ItemIcon((GameplayItemType)i, x, y + 55, 97, 1);
+        Label(ItemText(i, 0), x, y + 120, 25, w - 12, WHITE);
+        float tag = fminf(167, w - 16);
+        DrawRectangleRounded((Rectangle){x - tag/2, y + 138, tag, 26}, 1, 8, accent);
+        Label(ItemText(i, 1), x, y + 151, 18, tag - 8, ink);
+        const char *second = ItemText(i, 3);
+        Label(ItemText(i, 2), x, y + (*second ? 178 : 189), 17, w - 14, cream);
+        Label(second, x, y + 199, 17, w - 14, cream);
+    }
+}
+
+static void DrawControlGuide(float width)
+{
+    static const char *keys[][4] = {
+        {"A", "D", "Left", "Right"}, {"W", "Space", "Up"}, {"S", "Down"}, {"P"},
+        {"M"}, {"F5"}, {"F6"}, {"F1", "F2", "F3", "F4"}, {"F7"}, {"Esc"}
+    };
+    Label(Text(GOAL), 0, 151, 21, width - 40, gold);
+    for (int i = 0; i < 10; i++) {
+        float y = 193 + i * 42;
+        float left = -width / 2 + 18;
+        DrawRectangleRounded((Rectangle){left, y - 17, width - 36, 35}, .55f, 8, blue);
+        float x = left + 12;
+        for (int j = 0; j < 4 && keys[i][j]; j++) {
+            const char *key = keys[i][j];
+            float w = key[1] && key[2] ? 56 : 32;
+            DrawRectangleRounded((Rectangle){x, y - 11, w, 26}, .38f, 6, sky);
+            DrawRectangleRounded((Rectangle){x, y - 13, w, 25}, .38f, 6, cream);
+            Label(key, x + w/2, y, 17, w - 5, ink);
+            x += w + 6;
+        }
+        Label(Text(CHANGE_LANE + i), 109, y, 19, width - 270, WHITE);
+    }
+}
+
+static void DrawMenu(float halfWidth)
 {
     if (page == ROOT) {
         Card((Rectangle){-115, 35, 230, 74}, red);
@@ -1027,15 +1372,18 @@ static void DrawMenu(void)
         Label(Text(TITLE), 0, 213, 32, 240, WHITE);
         return;
     }
-    Card((Rectangle){-242, 120, 484, 490}, ink);
-    Caption title = page == HELP ? GUIDE : page == RECORDS ? BEST : page == CREDITS ? TEAM : OPTIONS;
-    Label(Text(title), 0, 193, 40, 420, gold);
     if (page == HELP) {
-        Label(Text(GOAL), 0, 275, 23, 438, cream);
-        Label(Text(MOVES), 0, 329, 23, 438, cream);
-        Label(Text(PAUSE_HINT), 0, 383, 23, 438, cream);
-        Label(Text(EXIT_HINT), 0, 437, 23, 438, cream);
-    } else if (page == RECORDS) {
+        float width = fminf(itemsTab ? 982 : 682, halfWidth * 2 - 24);
+        DrawRectangleRounded((Rectangle){-width/2, 10, width, 672}, .10f, 12, Fade(ink, .98f));
+        Label(Text(GUIDE), 0, 39, 32, 390, WHITE);
+        if (itemsTab) DrawItemGuide(width);
+        else DrawControlGuide(width);
+        return;
+    }
+    Card((Rectangle){-242, 120, 484, 490}, ink);
+    Caption title = page == RECORDS ? BEST : page == CREDITS ? TEAM : OPTIONS;
+    Label(Text(title), 0, 193, 40, 420, gold);
+    if (page == RECORDS) {
         Label(TextFormat("%d", stats.best), 0, 350, 68, 420, cream);
     } else if (page == CREDITS) {
         Label("NTNU  /  RUNNING MAN", 0, 237, 20, 360, WHITE);
@@ -1054,36 +1402,142 @@ static void DrawMenu(void)
             Label(TextFormat("%s: %s", Text(i ? RUN_LABEL : MENU_LABEL), Text(source)),
                   x, 250, 20, 156, source == BUILTIN ? cream : gold);
         }
-        DrawVolume(314);
+        DrawVolume(GAME_MENU);
+        Label(TextFormat("F1-F4  %s   /   F7  %s", Text(QUALITY_KEY), Text(AUTO_KEY)),
+              0, 481, 16, 389, cream);
     }
+}
+
+static void SpeedLines(float right, float top)
+{
+    if (boostMix <= 0) return;
+    for (int i = 0; i < 22; i++) {
+        float phase = fmodf(hud.phase * 1.6f + i * .37f, 1);
+        float side = i % 2 ? -1 : 1;
+        float x = side * right * (.78f + .28f * phase);
+        float y = (i * 47 % 101 - 50) * .018f * (360 - top);
+        Vector2 a = {x, 360 + y * (.78f + phase * .28f)};
+        Vector2 b = {x + side * right * .105f, a.y + y * .105f};
+        DrawLineEx(a, b, 1.6f + i % 3, Fade(i % 3 ? cream : gold, .46f * boostMix * sinf(PI * phase)));
+    }
+}
+
+static void DrawScores(float left, float top)
+{
+    Caption labels[] = {SCORE, COINS, BEST};
+    int values[] = {stats.score, stats.coins, stats.best};
+    const float widths[] = {166, 126, 112};
+    float start = left + 16;
+    for (int i = 0; i < 3; i++) {
+        float w = widths[i], x = start + w/2;
+        float pop = i < 2 ? sinf(PI * pulse[i] / 0.32f) : 0;
+        Rectangle card = {start, top + 16, w, 78};
+        Card(card, Fade(ink, .95f));
+        DrawRectangleRounded((Rectangle){start + 4, top + 20, w - 8, 29}, .8f, 8, blue);
+        Badge(labels[i], start + 23, top + 35);
+        bool twice = i == 0 && hud.stats.remaining[ITEM_PERFECT_EXAM] > 0;
+        Label(Text(labels[i]), x + (twice ? -8 : 15), top + 35, 16, w - (twice ? 96 : 47), WHITE);
+        if (twice) {
+            DrawRectangleRounded((Rectangle){start + w - 48, top + 21, 42, 27}, .75f, 8, red);
+            Label(Text(DOUBLE_SCORE), start + w - 27, top + 35, 21, 38, WHITE);
+        }
+        if (i == 1 && pop > 0) {
+            DrawRectangleRounded(card, .42f, 8, Fade(gold, pop * .16f));
+            DrawRectangleRoundedLinesEx(card, .42f, 8, 3, Fade(gold, pop * .85f));
+        }
+        float size = i == 0 ? 37 + pop * 3 : i == 1 ? 31 + pop * 8 : 25;
+        Label(TextFormat("%d", values[i]), x, top + 71 - 3 * pop, size, w - 12,
+              i == 1 ? gold : i == 2 ? (Color){194,218,245,255} : WHITE);
+        if (i == 1 && hud.prizeTime > 0) {
+            float alpha = Smooth(hud.prizeTime / .38f);
+            float y = top + 139 - 25 * (1 - hud.prizeTime / 1.15f);
+            float prizeX = x + 18;
+            DrawRectangleRounded((Rectangle){prizeX - 33, y - 17, 66, 34}, 1, 8, Fade(ink, alpha));
+            Label("+10", prizeX, y, 27, 60, Fade(gold, alpha));
+        }
+        start += w + 10;
+    }
+}
+
+static void DrawSlot(GameplayItemType type, Rectangle r)
+{
+    ItemAnimation slot = hud.slots[type];
+    Color accent = itemInfo[type].accent;
+    float remaining = (float)hud.stats.remaining[type], duration = (float)hud.stats.duration[type];
+    float ratio = duration > 0 ? fminf(1, remaining / duration) : 0;
+    float pop = sinf(PI * slot.pop / .38f);
+    float alpha = slot.fade > 0 ? Smooth(slot.fade / fadeLength) : 1;
+    float glow = ratio < .25f ? .5f + .35f * sinf(remaining * 7) : .38f;
+    r.x -= 20 * (1 - alpha);
+    Rectangle shadow = r;
+    shadow.y += 5;
+    DrawRectangleRounded(shadow, .33f, 10, Fade(ink, .34f * alpha));
+    DrawRectangleRounded(r, .33f, 10, Fade(ink, .89f * alpha));
+    DrawRectangleRoundedLinesEx(r, .33f, 10, 2 + pop, Fade(accent, alpha * fminf(1, glow + pop)));
+    float icon = fminf(82, r.width * .38f);
+    float x = r.x + 5 + icon/2, y = r.y + 40;
+    DrawCircleV((Vector2){x,y}, icon * .47f, Fade(accent, (.14f + .2f * pop) * alpha));
+    ItemIcon(type, x, y, icon * (1 + .13f * pop), alpha);
+    if (slot.broken) {
+        float radius = icon * (.4f + .22f * (1 - alpha));
+        for (int j = 0; j < 4; j++)
+            DrawRing((Vector2){x,y}, radius - 3, radius, j * 90, j * 90 + 58, 12, Fade(accent, alpha));
+    }
+    float textWidth = r.width - icon - 15;
+    x = r.x + r.width - textWidth / 2 - 6;
+    Label(ItemText(type, 0), x, r.y + 20, 21, textWidth, Fade(WHITE, alpha));
+    Label(slot.broken ? Text(BLOCKED) : ItemText(type, 1), x, r.y + 42, 17, textWidth, Fade(accent, alpha));
+    if (remaining > 0)
+        Label(TextFormat("%.1f s", ceilf(remaining * 10) / 10), x, r.y + 63, 16, textWidth, cream);
+    Rectangle bar = {r.x + 10, r.y + 83, r.width - 20, 8};
+    DrawRectangleRounded(bar, 1, 8, Fade(blue, alpha));
+    bar.width *= ratio;
+    if (bar.width > 0) DrawRectangleRounded(bar, 1, 8, Fade(accent, alpha));
+}
+
+static void DrawNotice(float right, float top)
+{
+    if (!hud.count) return;
+    GameplayItemType type = hud.notices[hud.head];
+    float in = Smooth((noticeLength - hud.noticeTime) / .16f);
+    float alpha = in * Smooth(hud.noticeTime / .32f);
+    float scale = .89f + .11f * in;
+    bool wide = right >= 415;
+    float w = fminf(278, right * .77f) * scale;
+    float x = right - (wide ? 98 : 16) - w/2, y = top + (wide ? 55 : 144);
+    Color accent = itemInfo[type].accent;
+    Rectangle box = {x - w/2, y - 36 * scale, w, 72 * scale};
+    DrawRectangleRounded(box, .48f, 10, Fade(ink, alpha * .96f));
+    DrawRectangleRoundedLinesEx(box, .48f, 10, 2, Fade(accent, alpha));
+    ItemIcon(type, box.x + 36, y, 61 * scale, alpha);
+    Label(TextFormat(Text(GOT_ITEM), ItemText(type, 0)), x + 30, y - 12, 22 * scale, w - 80, Fade(WHITE, alpha));
+    Label(type == ITEM_SCHOLARSHIP ? Text(PLUS_TEN) : ItemText(type, 1),
+          x + 30, y + 14, 18 * scale, w - 80, Fade(accent, alpha));
 }
 
 static void DrawHUD(float left, float top)
 {
-    Caption labels[] = {SCORE, COINS, BEST};
-    int values[] = {stats.score, stats.coins, stats.best};
-    for (int i = 0; i < 3; i++) {
-        float x = left + 84 + 144 * i;
-        Card((Rectangle){x - 67, top + 16, 134, 76}, ink);
-        DrawRectangleRounded((Rectangle){x - 63, top + 20, 126, 30}, 0.8f, 8, blue);
-        Badge(labels[i], x - 46, top + 35);
-        Label(Text(labels[i]), x + 15, top + 35, 16, 86, WHITE);
-        float pop = i < 2 ? sinf(PI * pulse[i] / 0.32f) : 0;
-        Label(TextFormat("%d", values[i]), x, top + 70 - 2 * pop, 30 + 8 * pop, 118,
-              i == 1 || pop > 0.5f ? gold : cream);
+    SpeedLines(-left, top);
+    DrawScores(left, top);
+    int row = 0;
+    float width = fminf(216, -left * .44f);
+    for (int i = 0; i < ITEM_TYPE_COUNT; i++) {
+        if (hud.stats.remaining[i] <= 0 && hud.slots[i].fade <= 0) continue;
+        DrawSlot((GameplayItemType)i, (Rectangle){left + 16, top + 111 + row * 113, width, 101});
+        row++;
     }
-    Card((Rectangle){left + 17, top + 110, 70, 84}, Fade(ink, 0.78f));
-    DrawRectangleRoundedLinesEx((Rectangle){left + 27, top + 118, 50, 46}, 0.5f, 8, 2, Fade(WHITE, 0.6f));
-    if (itemFraction > 0) {
-        Star(left + 52, top + 141, 18, gold);
-        Card((Rectangle){left + 96, top + 128, 166, 26}, ink);
-        DrawRectangleRounded((Rectangle){left + 101, top + 133, 156 * itemFraction, 16},
-                             1, 8, itemFraction < 0.25f ? red : gold);
-    } else Label("+", left + 52, top + 140, 30, 32, Fade(WHITE, 0.7f));
-    Label(Text(ITEM), left + 52, top + 179, 16, 60, WHITE);
+    if (!row) {
+        Card((Rectangle){left + 16, top + 111, 112, 123}, Fade(ink, .72f));
+        DrawRectangleRoundedLinesEx((Rectangle){left + 33, top + 122, 78, 72}, .5f, 8, 2, Fade(WHITE, .5f));
+        Label("+", left + 72, top + 157, 42, 65, Fade(WHITE, .72f));
+        Label(Text(ITEM), left + 72, top + 213, 19, 94, WHITE);
+    }
+    DrawNotice(-left, top);
     if (recordTime > 0) {
-        Card((Rectangle){-125, top + 213, 250, 50}, red);
-        Label(Text(NEW_BEST), 0, top + 238, 28 + 3 * sinf(recordTime * 8), 220, gold);
+        float x = -left - 107, y = top + (left > -415 && hud.count ? 212 : 130);
+        float alpha = Smooth(recordTime / .3f);
+        DrawRectangleRounded((Rectangle){x - 91, y - 20, 182, 40}, 1, 8, Fade(red, alpha));
+        Label(Text(NEW_BEST), x, y, 23, 166, Fade(gold, alpha));
     }
 }
 
@@ -1249,13 +1703,13 @@ void DrawUI(const Game *game)
     }
     switch (game->state) {
         case GAME_MENU:
-            DrawMenu();
+            DrawMenu(-edge.x);
             break;
         case GAME_RUNNING: DrawHUD(edge.x, edge.y); break;
         case GAME_PAUSED:
             Panel(PAUSED);
             Box(-165, 432, 330, 2, blue);
-            DrawVolume(475);
+            DrawVolume(GAME_PAUSED);
             break;
         case GAME_OVER: break;
     }
