@@ -104,8 +104,8 @@ static bool advance(Game *game, CampusSystem *campus, float dt, GameplayRunResul
         PlayerTriggerStumbleDanger(player); // 輕擦進入危機（或保護抵擋反應），不直接死亡
     }
     if (r.fatalHit) TriggerPlayerHit(player);
-    // 同一步可能先輕擦再撞上另一個障礙物，撞擊音只播一次。
-    if (r.stumbleTriggered || r.fatalHit) NotifyUI(UI_HIT);
+    // 坡壁和一般障礙共用撞擊音；同一步即使又輕擦或致命也只通知一次。
+    if (r.passConsumed || r.stumbleTriggered || r.fatalHit) NotifyUI(UI_HIT);
     return true;
 }
 

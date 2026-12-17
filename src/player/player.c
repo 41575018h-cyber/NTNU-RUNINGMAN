@@ -139,6 +139,7 @@ static float examTimeLeft = 0.0f;          // 雙倍分數剩餘
 static float passTimeLeft = 0.0f;          // 通行證剩餘
 static int passCharges = 0;                // 通行證抵擋次數（0 或 1）
 static float prevPassRemaining = 0.0f;     // 上一幀 gameplay 通行證剩餘（偵測消耗→碎裂）
+static bool rampPassHit = false;           // 本步撞坡已由通行證抵擋，待玩法結算
 static float powerAnimTime = 0.0f;         // 道具特效相位（僅 UpdatePlayer 累加，暫停凍結）
 static float scholarshipBurstTimeLeft = 0.0f; // 獎學金噴發特效剩餘
 static float shatterTimeLeft = 0.0f;       // 通行證碎裂特效剩餘
@@ -263,6 +264,8 @@ static void ClearPowerUpsInternal(void)
     examTimeLeft = 0.0f;
     passTimeLeft = 0.0f;
     passCharges = 0;
+    prevPassRemaining = 0.0f;
+    rampPassHit = false;
     powerAnimTime = 0.0f;
     scholarshipBurstTimeLeft = 0.0f;
     shatterTimeLeft = 0.0f;
@@ -308,7 +311,7 @@ static bool AbsorbHitInternal(void)
             passCharges = 0;
             passTimeLeft = 0.0f;
         }
-        shatterTimeLeft = PLAYER_SHATTER_DURATION;
+        if (!gs.passAvailable) shatterTimeLeft = PLAYER_SHATTER_DURATION;
         recoilTimeLeft = 0.40f;
         return true;
     }
@@ -319,6 +322,36 @@ static bool AbsorbHitInternal(void)
         return true;
     }
     return false;
+}
+
+bool TakePlayerRampPassHit(void)
+{
+    bool hit = rampPassHit;
+    rampPassHit = false;
+    return hit;
+}
+
+// 抵擋傷害仍須退出坡壁。側撞退回上幀位置；正面已無落腳處時找最近的可行跑道。
+static void RecoverFromRampWall(Player *player, float wallHeight)
+{
+    float limit = player->position.y + PLAYER_MAX_STEP_UP;
+    int safeLane = -1;
+    for (int i = 0; i < LANE_COUNT; i++) {
+        if (QueryGroundYAt(LaneX(i), player->position.z) > limit) continue;
+        if (safeLane < 0 || fabsf(LaneX(i) - prevFrameX) < fabsf(LaneX(safeLane) - prevFrameX))
+            safeLane = i;
+    }
+    if (safeLane >= 0) {
+        player->lane = safeLane;
+        player->position.x = QueryGroundYAt(prevFrameX, player->position.z) <= limit
+                           ? prevFrameX : LaneX(safeLane);
+        currentGroundY = QueryGroundYAt(player->position.x, player->position.z);
+    } else {
+        // 整幅平台沒有可退的車道，回到表面，避免在平台底下重複撞牆。
+        currentGroundY = wallHeight;
+        player->position.y = wallHeight;
+        verticalVelocity = 0.0f;
+    }
 }
 
 // 最近一次 UpdatePlayer 的事件旗標，下一次更新開始時清除（供音效／UI 查詢）。
@@ -400,6 +433,7 @@ void UpdatePlayer(Player *player, float dt)
     slideStartedEvent = false;
     scholarshipEvent = false;
     fatalHitEvent = false;
+    rampPassHit = false;
     // 本幀開始若處於碰撞反應，先不接受新的操作輸入（計時與物理仍會更新）。
     bool hitWasActive = hitTimeLeft > 0.0f;
     // 斜坡步進驗證用上一幀 X 快照（換道側擦彈回原跑道亦用此快照）。
@@ -468,6 +502,12 @@ void UpdatePlayer(Player *player, float dt)
                 prevY - targetGroundY <= currentRunSpeed * dt * 0.45f + 0.03f) {
                 player->position.y = targetGroundY;
             }
+        } else if (GetPlayerPassCharges(player) > 0) {
+            // 與障礙物相同：學生證優先，只有實際使用通行證才通知玩法扣除。
+            rampPassHit = !IsPlayerInvincible(player);
+            AbsorbHitInternal();
+            RecoverFromRampWall(player, targetGroundY);
+            targetX = LaneX(player->lane);
         } else if (fabsf(player->position.x - prevFrameX) > 0.001f) {
             // 側面撞牆：橫移切進高出腳底 >MAX_STEP_UP 的斜坡側壁/台側面 -> 彈回原跑道並進入危機
             // （彈回由 PlayerTriggerStumbleDanger 統一處理；此處不更新 groundY、不吸上台）。
@@ -629,7 +669,8 @@ void UpdatePlayer(Player *player, float dt)
         if (prevPassRemaining > 0.1f && nowPass <= 0.0f) {
             recoilTimeLeft = 0.40f;
         }
-        prevPassRemaining = nowPass;
+        // 坡壁受震已在本幀處理，下一幀不再由時間差重播。
+        prevPassRemaining = rampPassHit ? 0.0f : nowPass;
     }
     if (scholarshipBurstTimeLeft > 0.0f) { scholarshipBurstTimeLeft -= dt; if (scholarshipBurstTimeLeft < 0.0f) scholarshipBurstTimeLeft = 0.0f; }
     if (shatterTimeLeft > 0.0f) { shatterTimeLeft -= dt; if (shatterTimeLeft < 0.0f) shatterTimeLeft = 0.0f; }

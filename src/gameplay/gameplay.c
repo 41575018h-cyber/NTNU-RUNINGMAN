@@ -28,7 +28,7 @@
 #define ITEM_START 45.0f
 #define ITEM_LOOKAHEAD 120.0f
 #define ITEM_RECYCLE 6.0f
-#define MAGNET_RADIUS 5.0
+#define MAGNET_RADIUS 7.0
 #define COIN_FLIGHT_SECONDS 0.38
 #define SCHOLARSHIP_SECONDS 1.15
 #define DRINK_FACTOR 1.3
@@ -2332,6 +2332,14 @@ static void AdvanceCoinFlights(double seconds)
     gameplay.flightCount = kept;
 }
 
+static void ConsumeCampusPass(GameplayRunResult *result)
+{
+    // 本地測試用的通行證由 Player 自行繪製碎裂，正式拾取則由玩法繪製。
+    if (gameplay.remaining[ITEM_CAMPUS_PASS] > 0) gameplay.passFlash = 1;
+    gameplay.remaining[ITEM_CAMPUS_PASS] = 0;
+    result->passConsumed = true;
+}
+
 static void ResolveEvents(Game *game, const EventTimes *events, double t, MileageBox player,
                           const GameplayObstacle *obstacles, int count, bool *blocked,
                           const BoundingBox *previousWorldBox, GameplayRunResult *result)
@@ -2349,9 +2357,7 @@ static void ResolveEvents(Game *game, const EventTimes *events, double t, Mileag
         if (gameplay.remaining[ITEM_STUDENT_ID] > 0) {
             result->shieldBlocks++;
         } else if (gameplay.remaining[ITEM_CAMPUS_PASS] > 0) {
-            gameplay.remaining[ITEM_CAMPUS_PASS] = 0;
-            gameplay.passFlash = 1;
-            result->passConsumed = true;
+            ConsumeCampusPass(result);
         } else if (!IsPlayerInDanger(&game->player) && !PlayerIsChaserOnScreen(&game->player) &&
                    !PlayerIsInScrapeGrace(&game->player) &&
                    PlayerClassifyObstacleHit(&game->player,
@@ -2500,6 +2506,8 @@ GameplayRunResult GameplayProcessRun(Game *game, const GameplayStep *step,
     gameplay.previousCoinMotion.valid = false;
     gameplay.runDistance = start;
     result.processed = true;
+    // 坡壁由 Player 在幀初的地面查詢判定，不在 Campus 障礙盒清單內。
+    if (TakePlayerRampPassHit()) ConsumeCampusPass(&result);
     AdvanceRun(game, step, obstacles, count, blocked, &result);
     game->distance = (float)gameplay.runDistance;
     gameplay.coinSpinTime = fmod(gameplay.coinSpinTime + result.elapsed, COIN_SPIN_PERIOD);
