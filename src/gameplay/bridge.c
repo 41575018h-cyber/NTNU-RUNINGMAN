@@ -1,0 +1,184 @@
+#include "bridge.h"
+#include "player/player.h"
+#include "ui/ui.h"
+#include <math.h>
+
+static int width, height;
+static bool ready, automatic;
+static float pickupAge, hitAge;
+
+void GPResetRun(Game *game, CampusSystem *campus, GameState state)
+{
+    *game = (Game){.state = state};
+    InitPlayer(&game->player);
+    InitCampus(campus);
+    ResetGameplay(game);
+    pickupAge = hitAge = -1;
+    SetUIItemTime(0, 0);
+}
+
+static bool advance(Game *game, CampusSystem *campus, float dt)
+{
+    // Campus 在重設及每次成功推進後已補齊前方障礙。Z 是絕對里程。
+    GameplayObstacle boxes[GAMEPLAY_MAX_OBSTACLES];
+    int total = 0, count = 0;
+    float through = NAN;
+    const CampusObstacle *obs = CampusGetObstacles(campus, &total);
+    for (int i = 0; i < total; i++) {
+        if (!obs[i].active) continue;
+        if (count == GAMEPLAY_MAX_OBSTACLES) return false;
+        BoundingBox box = CampusGetObstacleBounds(&obs[i]);
+        boxes[count++] = (GameplayObstacle){obs[i].id, box};
+        through = fmaxf(through, box.max.z);
+    }
+    Player *player = &game->player;
+    BoundingBox before = PlayerBounds(player);
+    UpdatePlayerInGame(game, dt);
+    GameplayStep step = {before, PlayerBounds(player), dt};
+    GameplayRunResult r = GameplayProcessRun(game, &step, boxes, count, through);
+    if (!r.processed) return false;
+    CampusUpdateWorld(campus, game->distance, game->speed, (float)r.elapsed);
+    if (WasPlayerJumpStarted(player)) NotifyUI(UI_JUMP);
+    if (WasPlayerSlideStarted(player)) NotifyUI(UI_SLIDE);
+    if (pickupAge >= 0) pickupAge += (float)r.elapsed;
+    if (hitAge >= 0) hitAge += (float)r.elapsed;
+    if (r.itemsCollected) {
+        pickupAge = 0;
+        NotifyUI(UI_PICKUP);
+    }
+    if (r.shieldBlocks) hitAge = 0;
+    if (r.fatalHit) {
+        TriggerPlayerHit(player);
+        NotifyUI(UI_HIT);
+    }
+    return true;
+}
+
+bool GPUpdateGame(Game *game, CampusSystem *campus, float dt)
+{
+    switch (UpdateUI(game, dt)) {
+        case UI_START: case UI_RESTART: GPResetRun(game, campus, GAME_RUNNING); break;
+        case UI_HOME: GPResetRun(game, campus, GAME_MENU); break;
+        case UI_PAUSE:
+            if (!IsPlayerHit(&game->player)) game->state = GAME_PAUSED;
+            break;
+        case UI_RESUME: game->state = GAME_RUNNING; break;
+        case UI_QUIT: return false;
+        case UI_NONE:
+            if (game->state == GAME_RUNNING) {
+                if (!advance(game, campus, dt)) {
+                    TraceLog(LOG_WARNING, "Gameplay: rejected step, check campus coverage and IDs");
+                    return false;
+                }
+            } else if (game->state == GAME_OVER && IsPlayerHit(&game->player))
+                UpdatePlayer(&game->player, dt);
+            break;
+    }
+    GameplayStats s = GetGameplayStats();
+    SetUIStats((UIStats){s.score, s.coins, s.best, s.newRecord});
+    GameplayItemStats items = GetGameplayItemStats();
+    int best = 0;
+    for (int i = 1; i < ITEM_TYPE_COUNT; i++)
+        if (items.remaining[i] > items.remaining[best]) best = i;
+    SetUIItemTime((float)items.remaining[best], (float)items.duration[best]);
+    return true;
+}
+
+bool GPSceneReady(void) { return ready; }
+bool GPUsesAuto(void) { return automatic; }
+
+void GPCloseScene(void)
+{
+    if (ready) GPShutdown();
+    else {
+        UnloadStudentIdTextures();
+        UnloadCampusPassTextures();
+    }
+    ready = automatic = false;
+}
+
+bool GPOpenScene(Quality quality)
+{
+    GPCloseScene();
+    width = GetScreenWidth();
+    height = GetScreenHeight();
+    ready = GPInit(width, height, quality);
+    if (!ready) {
+        LoadStudentIdTextures();
+        LoadCampusPassTextures();
+        TraceLog(LOG_WARNING, "Gameplay: initialization failed, using legacy drawing");
+    }
+    return ready;
+}
+
+void GPSelect(Quality quality)
+{
+    automatic = false;
+    if (ready && !GPSetQuality(quality))
+        TraceLog(LOG_WARNING, "Gameplay: requested quality unavailable, using Low");
+}
+
+void GPPrepare(const Game *game, float dt)
+{
+    int w = GetScreenWidth(), h = GetScreenHeight();
+    if (w < 16 || h < 16 || IsWindowMinimized()) return;
+    if (w != width || h != height) {
+        bool resume = automatic;
+        GPOpenScene(ready ? GPQuality() : LOW);
+        automatic = ready && resume;
+    } else if (automatic) {
+        GPAutoStep(dt, game->state == GAME_RUNNING && IsWindowFocused());
+    }
+}
+
+void GPScene(const Game *game, const CampusSystem *campus, Camera3D camera, const GPFrame *preview)
+{
+    if (ready) GPBegin(SKYBLUE);
+    else ClearBackground(SKYBLUE);
+    BeginMode3D(camera);
+    DrawCampusWithSystem(campus, game->distance);
+    DrawPlayer(&game->player);
+    if (ready) {
+        GPFrame frame;
+        if (!preview) {
+            GameplaySnapshot(game, &frame);
+            frame.pickupAge = pickupAge;
+            frame.hitAge = hitAge;
+            preview = &frame;
+        }
+        GPDraw(preview, camera);
+    } else {
+        DrawGameplay(game);
+        DrawStudentIdShield(game, PlayerBounds(&game->player), camera.position);
+    }
+    EndMode3D();
+    if (ready) GPEnd();
+}
+
+// 校準回呼同步執行；只借用場景，沒有更新或拾取。
+static const Game *sampleGame;
+static const CampusSystem *sampleCampus;
+static Camera3D sampleCamera;
+
+static void calibrate(float t)
+{
+    GPFrame f = {.time=t, .center={0,1,0}, .hitAge=-1, .pickupAge=-1};
+    for (int i = 0; i < ITEM_TYPE_COUNT; i++) {
+        f.items[f.count++] = (GPItem){(GameplayItemType)i, {LaneX(i%3),1.1f,-3-5*(i/3)}};
+        f.active[i] = true;
+    }
+    for (int i = 0; i < 32; i++) f.coins[f.coinCount++] = (Vector3){0,.7f,-i*1.5f};
+    GPScene(sampleGame, sampleCampus, sampleCamera, &f);
+}
+
+void GPAutomatic(const Game *game, const CampusSystem *campus, Camera3D camera)
+{
+    if (!ready) return;
+    sampleGame = game;
+    sampleCampus = campus;
+    sampleCamera = camera;
+    GPAutoCalibrate(calibrate);
+    sampleGame = NULL;
+    sampleCampus = NULL;
+    automatic = true;
+}
