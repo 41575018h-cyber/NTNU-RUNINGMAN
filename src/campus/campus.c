@@ -348,22 +348,156 @@ static Texture2D CreateBuildingNameSignTexture(Font font, const char *name) {
     );
 }
 
+static bool IsNearWhitePixel(Color c) {
+    return c.r >= 235 && c.g >= 235 && c.b >= 235;
+}
+
+// 讀入白底照片後自動去背、裁掉多餘白邊，再做成貼圖。
+// 從四個邊界做洪水填充，只移除「連到外圍」的白色，雕像內部的白色文字不會被挖洞。
+static bool RemoveWhiteBackdrop(Image *img) {
+    if (!img || !img->data || img->width <= 0 || img->height <= 0) return false;
+
+    ImageFormat(img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    int w = img->width;
+    int h = img->height;
+    Color *pixels = (Color *)img->data;
+    int *queue = (int *)malloc((size_t)w * (size_t)h * sizeof(int));
+    if (!queue) return false;
+
+    int head = 0, tail = 0;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (x != 0 && x != w - 1 && y != 0 && y != h - 1) continue;
+            int idx = y * w + x;
+            if (pixels[idx].a == 0 || IsNearWhitePixel(pixels[idx])) {
+                pixels[idx].a = 0;
+                queue[tail++] = idx;
+            }
+        }
+    }
+
+    const int dx[4] = { 1, -1, 0, 0 };
+    const int dy[4] = { 0, 0, 1, -1 };
+    while (head < tail) {
+        int idx = queue[head++];
+        int x = idx % w;
+        int y = idx / w;
+        for (int dir = 0; dir < 4; dir++) {
+            int nx = x + dx[dir];
+            int ny = y + dy[dir];
+            if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+            int nIdx = ny * w + nx;
+            if (pixels[nIdx].a == 0) continue;
+            if (!IsNearWhitePixel(pixels[nIdx])) continue;
+            pixels[nIdx].a = 0;
+            queue[tail++] = nIdx;
+        }
+    }
+    free(queue);
+
+    // 邊緣柔化：緊鄰透明背景的白色過渡像素改成半透明，避免白邊
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            int idx = y * w + x;
+            Color c = pixels[idx];
+            if (c.a == 0) continue;
+            bool touchesTransparent = false;
+            for (int dir = 0; dir < 4 && !touchesTransparent; dir++) {
+                int nx = x + dx[dir];
+                int ny = y + dy[dir];
+                if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                if (pixels[ny * w + nx].a == 0) touchesTransparent = true;
+            }
+            if (!touchesTransparent) continue;
+            unsigned char minCh = c.r;
+            if (c.g < minCh) minCh = c.g;
+            if (c.b < minCh) minCh = c.b;
+            if (minCh > 190) {
+                int alpha = ((255 - (int)minCh) * 255) / 65;
+                if (alpha < 0) alpha = 0;
+                if (alpha > 255) alpha = 255;
+                pixels[idx].a = (unsigned char)alpha;
+            }
+        }
+    }
+
+    // 依不透明範圍裁切，讓貼圖比例貼合雕像本體
+    int minX = w, minY = h, maxX = -1, maxY = -1;
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (pixels[y * w + x].a <= 8) continue;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+    }
+    if (maxX < minX || maxY < minY) return false;
+
+    int pad = 2;
+    if (minX > pad) minX -= pad;
+    if (minY > pad) minY -= pad;
+    if (maxX < w - 1 - pad) maxX += pad;
+    if (maxY < h - 1 - pad) maxY += pad;
+    ImageCrop(img, (Rectangle){ (float)minX, (float)minY,
+                                (float)(maxX - minX + 1), (float)(maxY - minY + 1) });
+    return true;
+}
+
+// 依檔案開頭的魔術數字判斷實際格式，避免把 JPEG 存成 .png 時 raylib 解碼失敗
+static Image LoadConfuciusImage(const char *path) {
+    int size = 0;
+    unsigned char *data = LoadFileData(path, &size);
+    if (!data || size <= 0) {
+        if (data) UnloadFileData(data);
+        return (Image){ 0 };
+    }
+    const char *type = ".png";
+    if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+        type = ".jpg";
+    } else if (!(size >= 8 && data[0] == 0x89 && data[1] == 0x50 &&
+                 data[2] == 0x4E && data[3] == 0x47)) {
+        type = NULL;  // 未知格式，交給 raylib 依副檔名嘗試
+    }
+    Image img = type ? LoadImageFromMemory(type, data, size) : LoadImage(path);
+    UnloadFileData(data);
+    return img;
+}
+
 void InitConfucius(void) {
     if (confuciusLoaded) return;
     if (!IsWindowReady()) return;
 
-    confuciusTexture = LoadTexture("assets/campus/confucius_statue.png");
-    SetTextureFilter(confuciusTexture, TEXTURE_FILTER_BILINEAR);
+    Image img = LoadConfuciusImage("assets/campus/confucius_statue.png");
+    if (!img.data) {
+        TraceLog(LOG_WARNING, "Campus: 找不到或無法讀取 assets/campus/confucius_statue.png，孔子像將不顯示");
+        confuciusLoaded = true;
+        return;
+    }
+    if (RemoveWhiteBackdrop(&img)) {
+        confuciusTexture = LoadTextureFromImage(img);
+        SetTextureFilter(confuciusTexture, TEXTURE_FILTER_BILINEAR);
+    }
+    UnloadImage(img);
     confuciusLoaded = true;
 }
 
+// position 是雕像底座中心（貼齊地面）；Raylib 的 DrawBillboardPro 以 origin (0,0)
+// 從左下角往右上延伸，所以這裡自行換算成左下角，避免雕像整座浮在半空。
 void DrawConfucius(Camera3D camera, Vector3 position) {
     if (!confuciusLoaded && IsWindowReady()) {
         InitConfucius();
     }
     if (confuciusTexture.id == 0) return;
 
-    DrawBillboard(camera, confuciusTexture, position, 7.8f, WHITE);
+    float height = 7.8f;
+    float aspect = (float)confuciusTexture.width / (float)confuciusTexture.height;
+    float width = height * aspect;
+    Rectangle source = { 0.0f, 0.0f, (float)confuciusTexture.width, (float)confuciusTexture.height };
+    Vector3 bottomLeft = { position.x - width * 0.5f, position.y, position.z };
+    DrawBillboardPro(camera, confuciusTexture, source, bottomLeft,
+                     (Vector3){ 0.0f, 1.0f, 0.0f }, (Vector2){ width, height },
+                     (Vector2){ 0.0f, 0.0f }, 0.0f, WHITE);
 }
 
 void UnloadConfucius(void) {
@@ -993,9 +1127,9 @@ static void CampusRegisterLandmarkFootprints(CampusLandmarkType lm, int variant,
             break;
         case CAMPUS_LANDMARK_TRACK_FIELD:
             CampusAddFootprint(9.1f, 17.9f, zFront - 34.6f, zFront - 13.4f);
-            if (variant % 3 == 0) {
-                // 孔子像（x = ±13.4, z = zFront - 6），避免圍牆欄杆穿過雕像
-                float statueX = ((variant / 3) % 2 == 0) ? 13.4f : -13.4f;
+            {
+                // 每次操場場景都放孔子像（x = ±13.4, z = zFront - 6），避免圍牆欄杆穿過雕像
+                float statueX = (variant % 2 == 0) ? 13.4f : -13.4f;
                 CampusAddFootprint(statueX - 2.0f, statueX + 2.0f, zFront - 8.2f, zFront - 3.8f);
             }
             break;
@@ -1905,7 +2039,7 @@ static void DrawConfuciusStatueAt(const CampusSystem *campus, float cx, float zP
     cam.fovy = 52.0f;
     cam.projection = CAMERA_PERSPECTIVE;
 
-    DrawConfucius(cam, (Vector3){ cx, 3.95f, zPos });
+    DrawConfucius(cam, (Vector3){ cx, 0.14f, zPos });
 }
 
 static void DrawCampusGate(const CampusSystem *campus, float zPos, float distance) {
@@ -3231,8 +3365,8 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
                 break;
             case CAMPUS_LANDMARK_TRACK_FIELD:
                 DrawTrackField(zFront - 24.0f);
-                if (variant % 3 == 0) {
-                    float statueX = ((variant / 3) % 2 == 0) ? 13.4f : -13.4f;
+                {
+                    float statueX = (variant % 2 == 0) ? 13.4f : -13.4f;
                     DrawConfuciusStatueAt(campus, statueX, zFront - 6.0f);
                 }
                 break;
