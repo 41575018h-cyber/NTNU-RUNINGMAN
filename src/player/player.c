@@ -1,5 +1,6 @@
 #include "player.h"
 #include "gameplay/gameplay.h" // 組員道具統計（GetGameplayItemStats）：特效與保護查詢以此為主、本地計時為備援
+#include "gameplay/bridge.h"   // GPSceneReady／GPQuality：判斷組員護盾球體是否實際繪製（去重備援依據）
 
 #include "rlgl.h"   // rlPushMatrix／rlRotatef／rlPopMatrix（階層骨架父子矩陣變換）
 
@@ -231,6 +232,16 @@ static float SlopePitchFor(float x, float viewZ)
     return ClampFloat(atanf(grade) * 57.29578f * 0.6f, -9.0f, 9.0f);
 }
 
+// 目前是否在上坡（即時坡度或平滑坡度任一超過 2 度）：上坡不可滑剷的共用判定。
+static bool IsPlayerUphill(const Player *player)
+{
+    if (player == NULL) {
+        return false;
+    }
+    return slopePitchDeg > 2.0f ||
+           SlopePitchFor(player->position.x, player->position.z) > 2.0f;
+}
+
 // 線性插值：t = 0 回傳 a、t = 1 回傳 b（滑行姿勢與陰影形變以 dt 混合時使用）。
 static float LerpFloat(float a, float b, float t)
 {
@@ -320,7 +331,7 @@ static bool slideStartedEvent = false;
 // 急墜（見 UpdatePlayer 重力步驟），觸地時剩餘滑行時間無縫接續側身滑剷。
 static void StartSlide(Player *player)
 {
-    if (slopePitchDeg > 2.0f) {
+    if (IsPlayerUphill(player)) {
         return; // 上坡不可滑剷（坡底蓄勢/平地/下坡/平台可滑；空中急墜轉滑行同樣受此限制）
     }
     slideTimeLeft = PLAYER_SLIDE_DURATION;
@@ -477,6 +488,11 @@ void UpdatePlayer(Player *player, float dt)
             float slopeTarget = SlopePitchFor(player->position.x, player->position.z);
             slopePitchDeg += (slopeTarget - slopePitchDeg) * slopeAlpha;
         }
+    }
+
+    // 上坡禁滑：已在滑行中衝進上坡即取消滑行（恢復站立）；平地/下坡/平台滑行不受影響。
+    if (slideTimeLeft > 0.0f && IsPlayerUphill(player)) {
+        CancelSlide(player);
     }
 
     // 換道側傾（Roll）：依與目標跑道的距離差決定想傾的角度（向移動方向傾），
@@ -1082,8 +1098,8 @@ bool WasPlayerFatalHit(const Player *player)
     return player != NULL && fatalHitEvent;
 }
 
-PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *obstacleBox,
-                                         const BoundingBox *previousBox)
+PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *currentBox,
+                                         const BoundingBox *previousBox, const BoundingBox *obstacleBox)
 {
     BoundingBox cur;
     float overlapX;
@@ -1095,13 +1111,57 @@ PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox
     if (player == NULL || obstacleBox == NULL) {
         return PLAYER_HIT_FATAL;
     }
-    cur = PlayerBounds(player);
+    cur = currentBox != NULL ? *currentBox : PlayerBounds(player);
     overlapX = fminf(cur.max.x, obstacleBox->max.x) - fmaxf(cur.min.x, obstacleBox->min.x);
     if (overlapX < 0.0f) overlapX = 0.0f;
     overlapY = fminf(cur.max.y, obstacleBox->max.y) - fmaxf(cur.min.y, obstacleBox->min.y);
     if (overlapY < 0.0f) overlapY = 0.0f;
     obsW = obstacleBox->max.x - obstacleBox->min.x;
     ratio = obsW > 0.0f ? overlapX / obsW : 1.0f;
+    airborne = IsPlayerJumping(player) || IsPlayerFalling(player);
+    if (previousBox != NULL) {
+        // 進入面別判定（里程座標：Z 為前進方向，障礙前臉為 min.z 面）：
+        bool enteredFront = previousBox->max.z <= obstacleBox->min.z + 0.001f && cur.max.z > obstacleBox->min.z;
+        bool enteredSide = (previousBox->max.x <= obstacleBox->min.x + 0.001f && cur.max.x > obstacleBox->min.x) ||
+                           (previousBox->min.x >= obstacleBox->max.x - 0.001f && cur.min.x < obstacleBox->max.x);
+        bool enteredTop = previousBox->min.y >= obstacleBox->max.y - 0.001f && cur.min.y < obstacleBox->max.y;
+        if (enteredTop && overlapY < 0.45f) {
+            return PLAYER_HIT_LIGHT; // 落上頂緣輕擦
+        }
+        if (enteredFront && overlapX >= 0.20f && overlapY > 0.20f) {
+            return PLAYER_HIT_FATAL; // 正面直撞前臉（實質寬度/高度重疊）：直接被抓
+        }
+        if (enteredSide && !enteredFront) {
+            return PLAYER_HIT_LIGHT; // 換道切入側臉/側緣：側擦進入危機
+        }
+        if (enteredFront) {
+            return PLAYER_HIT_LIGHT; // 僅前角輕擦（X 重疊不足 0.20）
+        }
+        // 已在重疊中（上一段已三軸重疊、本段無新進入面）：以主導運動軸判定。
+        {
+            bool prevOverlap = previousBox->max.x > obstacleBox->min.x && previousBox->min.x < obstacleBox->max.x &&
+                               previousBox->max.z > obstacleBox->min.z && previousBox->min.z < obstacleBox->max.z &&
+                               previousBox->min.y < obstacleBox->max.y && previousBox->max.y > obstacleBox->min.y;
+            if (prevOverlap) {
+                float dzMove = cur.max.z - previousBox->max.z;
+                float dxMove = fabsf(((cur.min.x + cur.max.x) - (previousBox->min.x + previousBox->max.x)) * 0.5f);
+                float dyMove = cur.min.y - previousBox->min.y;
+                if (dzMove > 0.001f && dzMove >= dxMove && dzMove >= -dyMove &&
+                    overlapX >= 0.20f && overlapY > 0.20f) {
+                    return PLAYER_HIT_FATAL; // 已在障礙縱深內仍向前壓入前臉：正面狠撞
+                }
+                if (dyMove < -0.001f && -dyMove > dzMove && -dyMove > dxMove && overlapY < 0.45f) {
+                    return PLAYER_HIT_LIGHT; // 向下落上頂緣
+                }
+            }
+        }
+    }
+    // 跳躍擦頂（備援）：腳底位於障礙頂部 0.45m 帶內且縱向淺重疊才算擦頂；
+    // 腳底在頂帶以下迎面撞入前臉者不適用（由上方進入面別/穿透比判定狠撞）。
+    if (airborne && overlapY > 0.0f && overlapY < 0.45f && cur.min.y > obstacleBox->max.y - 0.45f) {
+        return PLAYER_HIT_LIGHT;
+    }
+    // 無上一幀資訊或已在重疊中：以穿透比備援（換道中 <=60% 輕擦；穩定深撞 >55% 狠撞）。
     laneChanging = false;
     if (previousBox != NULL) {
         float curCx = (cur.min.x + cur.max.x) * 0.5f;
@@ -1113,16 +1173,9 @@ PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox
     if (fabsf(player->position.x - (float)LaneX(player->lane)) > 0.05f) {
         laneChanging = true;
     }
-    airborne = IsPlayerJumping(player) || IsPlayerFalling(player);
-    // 跳躍擦頂：空中有重疊但縱向僅淺淺壓過障礙頂緣 → 輕擦（起跳/落地脫離緩衝）。
-    if (airborne && overlapY > 0.0f && overlapY < 0.45f && cur.min.y > obstacleBox->min.y) {
-        return PLAYER_HIT_LIGHT;
-    }
-    // 換道途中側擦障礙邊緣（穿透 <=60%）→ 輕擦進入危機。
     if (laneChanging && ratio <= 0.60f) {
         return PLAYER_HIT_LIGHT;
     }
-    // 穩定同跑道：穿透 >55% 視為正面深撞狠撞；邊緣淺擦（<=55%）→ 輕擦。
     if (ratio <= 0.55f) {
         return PLAYER_HIT_LIGHT;
     }
@@ -3460,34 +3513,202 @@ static void DrawGroundShadow(const Player *player)
     rlPopMatrix();
 }
 
+// 備援特效立即模式繪製：GP 管線內原生透明 Mesh 繪製不可靠（實測被吞），改以 rlBegin 三角網格
+// 直接發射頂點（與 GP 粒子系統相同路徑），數量少（每幀數十個，不影響效能）。
+static void EffTri(Vector3 a, Vector3 b, Vector3 c)
+{
+    rlVertex3f(a.x, a.y, a.z);
+    rlVertex3f(b.x, b.y, b.z);
+    rlVertex3f(c.x, c.y, c.z);
+}
+
+static void EffRevolve(Vector3 startPos, Vector3 dir, const float *axial, const float *rad, int profileCount, int sides, Color color)
+{
+    Vector3 bu;
+    Vector3 bv;
+    int i;
+    int j;
+    PrimBasis(dir, &bu, &bv);
+    rlDisableBackfaceCulling();
+    rlBegin(RL_TRIANGLES);
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    for (i = 0; i + 1 < profileCount; i++) {
+        for (j = 0; j < sides; j++) {
+            float a0 = 6.2831853f * (float)j / (float)sides;
+            float a1 = 6.2831853f * (float)(j + 1) / (float)sides;
+            float c0 = cosf(a0);
+            float s0 = sinf(a0);
+            float c1 = cosf(a1);
+            float s1 = sinf(a1);
+            Vector3 p00 = {startPos.x + dir.x * axial[i] + (bu.x * c0 + bv.x * s0) * rad[i],
+                           startPos.y + dir.y * axial[i] + (bu.y * c0 + bv.y * s0) * rad[i],
+                           startPos.z + dir.z * axial[i] + (bu.z * c0 + bv.z * s0) * rad[i]};
+            Vector3 p01 = {startPos.x + dir.x * axial[i] + (bu.x * c1 + bv.x * s1) * rad[i],
+                           startPos.y + dir.y * axial[i] + (bu.y * c1 + bv.y * s1) * rad[i],
+                           startPos.z + dir.z * axial[i] + (bu.z * c1 + bv.z * s1) * rad[i]};
+            Vector3 p11 = {startPos.x + dir.x * axial[i + 1] + (bu.x * c1 + bv.x * s1) * rad[i + 1],
+                           startPos.y + dir.y * axial[i + 1] + (bu.y * c1 + bv.y * s1) * rad[i + 1],
+                           startPos.z + dir.z * axial[i + 1] + (bu.z * c1 + bv.z * s1) * rad[i + 1]};
+            Vector3 p10 = {startPos.x + dir.x * axial[i + 1] + (bu.x * c0 + bv.x * s0) * rad[i + 1],
+                           startPos.y + dir.y * axial[i + 1] + (bu.y * c0 + bv.y * s0) * rad[i + 1],
+                           startPos.z + dir.z * axial[i + 1] + (bu.z * c0 + bv.z * s0) * rad[i + 1]};
+            EffTri(p00, p11, p01);
+            EffTri(p00, p10, p11);
+            EffTri(p00, p01, p11); // 反繞序併發：GP 管線前/背面定義與直畫不同，雙繞序確保不被剔除
+            EffTri(p00, p11, p10);
+        }
+    }
+    rlEnd();
+    rlEnableBackfaceCulling();
+}
+
+static void EffSphereEx(Vector3 center, float radius, int rings, int slices, Color color)
+{
+    float axial[17];
+    float rad[17];
+    Vector3 startPos;
+    int i;
+    if (radius <= 0.0f) return;
+    if (rings < 1) rings = 1;
+    if (rings > 16) rings = 16;
+    if (slices < 3) slices = 3;
+    if (slices > 20) slices = 20;
+    startPos = (Vector3){center.x, center.y - radius, center.z};
+    for (i = 0; i <= rings; i++) {
+        float lat = -1.5707963f + 3.14159265f * (float)i / (float)rings;
+        axial[i] = radius * (sinf(lat) + 1.0f);
+        rad[i] = radius * cosf(lat);
+    }
+    EffRevolve(startPos, (Vector3){0.0f, 1.0f, 0.0f}, axial, rad, rings + 1, slices, color);
+}
+
+static void EffCylinder(Vector3 position, float radiusTop, float radiusBottom, float height, int sides, Color color)
+{
+    float axial[4] = {0.0f, 0.0f, height, height};
+    float rad[4] = {0.0f, radiusBottom, radiusTop, 0.0f};
+    Vector3 startPos = {position.x, position.y - height * 0.5f, position.z};
+    if (sides < 3) sides = 3;
+    if (sides > 20) sides = 20;
+    EffRevolve(startPos, (Vector3){0.0f, 1.0f, 0.0f}, axial, rad, 4, sides, color);
+}
+
+static void EffCapsule(Vector3 startPos, Vector3 endPos, float radius, int rings, int slices, Color color)
+{
+    Vector3 dir = {endPos.x - startPos.x, endPos.y - startPos.y, endPos.z - startPos.z};
+    float length = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    float axial[36];
+    float rad[36];
+    int pc = 0;
+    int s;
+    Vector3 origin;
+    if (radius <= 0.0f || length < 0.000001f) return;
+    if (rings < 1) rings = 1;
+    if (rings > 16) rings = 16;
+    if (slices < 3) slices = 3;
+    if (slices > 20) slices = 20;
+    dir.x /= length;
+    dir.y /= length;
+    dir.z /= length;
+    if (radius <= 0.012f) {
+        float ax2[4] = {0.0f, 0.0f, length, length};
+        float rd2[4] = {0.0f, radius, radius, 0.0f};
+        EffRevolve(startPos, dir, ax2, rd2, 4, 6, color);
+        return;
+    }
+    origin = (Vector3){startPos.x - dir.x * radius, startPos.y - dir.y * radius, startPos.z - dir.z * radius};
+    for (s = 0; s <= rings; s++) {
+        float t = (float)s / (float)rings;
+        float half = 1.5707963f * t;
+        axial[pc] = radius * (1.0f - cosf(half));
+        rad[pc] = radius * sinf(half);
+        pc++;
+    }
+    axial[pc] = radius + length;
+    rad[pc] = radius;
+    pc++;
+    for (s = 1; s <= rings; s++) {
+        float t = (float)s / (float)rings;
+        float half = 1.5707963f * t;
+        axial[pc] = radius + length + radius * sinf(half);
+        rad[pc] = radius * cosf(half);
+        pc++;
+    }
+    EffRevolve(origin, dir, axial, rad, pc, slices, color);
+}
+
+static void EffWireSphere(Vector3 center, float radius, int rings, int slices, Color color)
+{
+    int i;
+    int j;
+    if (radius <= 0.0f) return;
+    if (rings < 2) rings = 2;
+    if (rings > 16) rings = 16;
+    if (slices < 3) slices = 3;
+    if (slices > 20) slices = 20;
+    rlBegin(RL_LINES);
+    rlColor4ub(color.r, color.g, color.b, color.a);
+    for (i = 0; i <= rings; i++) {
+        float lat = -1.5707963f + 3.14159265f * (float)i / (float)rings;
+        float y = sinf(lat) * radius;
+        float rr = cosf(lat) * radius;
+        for (j = 0; j < slices; j++) {
+            float a0 = 6.2831853f * (float)j / (float)slices;
+            float a1 = 6.2831853f * (float)(j + 1) / (float)slices;
+            rlVertex3f(center.x + cosf(a0) * rr, center.y + y, center.z + sinf(a0) * rr);
+            rlVertex3f(center.x + cosf(a1) * rr, center.y + y, center.z + sinf(a1) * rr);
+        }
+    }
+    for (j = 0; j < slices; j++) {
+        float lon = 6.2831853f * (float)j / (float)slices;
+        float cl = cosf(lon);
+        float sl = sinf(lon);
+        for (i = 0; i < rings; i++) {
+            float la0 = -1.5707963f + 3.14159265f * (float)i / (float)rings;
+            float la1 = -1.5707963f + 3.14159265f * (float)(i + 1) / (float)rings;
+            rlVertex3f(center.x + cl * cosf(la0) * radius, center.y + sinf(la0) * radius, center.z + sl * cosf(la0) * radius);
+            rlVertex3f(center.x + cl * cosf(la1) * radius, center.y + sinf(la1) * radius, center.z + sl * cosf(la1) * radius);
+        }
+    }
+    rlEnd();
+}
+
 // 道具特效（全部以 powerAnimTime 為相位，僅 UpdatePlayer 推進 → 暫停自動凍結）。
 // 去重原則：組員 DrawGameplay 已畫磁鐵波紋／速度線／考卷星光／通行證六角罩＋碎裂／
 // 獎學金噴發，學生證藍盾由組員 DrawStudentIdShield 畫（main 於 DrawPlayer 後呼叫）；
 // 本函式只在本地備援計時生效且組員統計未生效時畫同類備援特效，避免雙重疊加。
 // 暈眩星圈為角色專屬反應（組員無此項），維持本模組繪製。
-static void DrawPowerUpEffects(const Player *player)
+void PlayerDrawPowerUpEffects(const Player *player)
 {
     Vector3 center = {player->position.x, player->position.y + 0.95f, player->position.z};
     int i;
     GameplayItemStats gs = GetGameplayItemStats();
-    // 去重：組員統計生效時由組員特效負責，本端同類特效不重畫（僅本地備援時畫）。
-    bool fxInv = invincibleTimeLeft > 0.0f && gs.remaining[ITEM_STUDENT_ID] <= 0;
+    // 去重（可疊加）：同種特效只畫一次、不同種可同時疊加。組員護盾球體僅在 GP HIGH 以上或
+    // Legacy 路徑（DrawStudentIdShield／DrawPassEffects）實際繪製；其餘情況（本地備援或
+    // GP LOW/MEDIUM 跳過球體）由本端備援護盾補上，與組員弧線／波紋等其他效果疊加呈現。
+    bool gpReady = GPSceneReady();
+    bool gpShieldSpheres = gpReady && GPQuality() >= HIGH;
+    bool teamIdDrawn = gs.remaining[ITEM_STUDENT_ID] > 0 && (gpShieldSpheres || !gpReady);
+    bool teamPassDrawn = gs.passAvailable && (gpShieldSpheres || !gpReady);
+    bool anyInv = invincibleTimeLeft > 0.0f || gs.remaining[ITEM_STUDENT_ID] > 0;
+    bool anyPass = (passCharges > 0 && passTimeLeft > 0.0f) || gs.passAvailable;
+    bool fxInv = anyInv && !teamIdDrawn;
+    bool fxPass = anyPass && !teamPassDrawn;
+    // 磁鐵/能量/考卷：組員統計生效時由組員畫（本端不重複），僅本地生效時本端備援畫（與其他種效果仍可疊加）。
     bool fxMagnet = magnetTimeLeft > 0.0f && gs.remaining[ITEM_CREDIT_MAGNET] <= 0;
     bool fxEnergy = energyDrinkTimeLeft > 0.0f && gs.remaining[ITEM_ENERGY_DRINK] <= 0;
     bool fxExam = examTimeLeft > 0.0f && gs.remaining[ITEM_PERFECT_EXAM] <= 0;
-    bool fxPass = (passCharges > 0 && passTimeLeft > 0.0f) && !gs.passAvailable;
     if (fxInv) {
         float r = 1.02f + 0.04f * sinf(powerAnimTime * 6.0f);
-        DrawSphereEx(center, r, 12, 16, Fade((Color){70, 150, 255, 255}, 0.18f));
-        DrawSphereWires(center, r, 8, 12, Fade((Color){120, 190, 255, 255}, 0.35f));
+        (DrawSphereEx)(center, r, 12, 16, Fade((Color){70, 150, 255, 255}, 0.30f));
+        EffWireSphere(center, r, 8, 12, Fade((Color){120, 190, 255, 255}, 0.55f));
     }
     if (fxMagnet) {
         float groundY = currentGroundY;
         for (i = 0; i < 3; i++) {
             float phase = FractFloat(powerAnimTime * 0.6f + (float)i / 3.0f);
             float rr = 0.4f + phase * 2.2f;
-            DrawCylinder((Vector3){player->position.x, groundY + 0.03f + (float)i * 0.012f, player->position.z},
-                         rr, rr, 0.012f, 28, Fade((Color){170, 90, 255, 255}, (1.0f - phase) * 0.32f));
+            (DrawCylinder)((Vector3){player->position.x, groundY + 0.03f + (float)i * 0.012f, player->position.z},
+                         rr, rr, 0.012f, 28, Fade((Color){170, 90, 255, 255}, (1.0f - phase) * 0.50f));
         }
     }
     if (fxEnergy) {
@@ -3496,7 +3717,7 @@ static void DrawPowerUpEffects(const Player *player)
             float zz = player->position.z + 0.3f + phase * 3.5f;
             float xx = player->position.x + sinf((float)i * 7.3f) * 0.7f;
             float yy = player->position.y + 0.3f + FractFloat((float)i * 0.61f) * 1.3f;
-            DrawCapsule((Vector3){xx, yy, zz}, (Vector3){xx, yy, zz + 0.5f},
+            EffCapsule((Vector3){xx, yy, zz}, (Vector3){xx, yy, zz + 0.5f},
                         0.012f, 3, 6, Fade((Color){255, 170, 60, 255}, (1.0f - phase) * 0.7f));
         }
         // 能量拖尾粒子：身後低處橘金拖尾（向後下方消散）。
@@ -3506,7 +3727,7 @@ static void DrawPowerUpEffects(const Player *player)
             Vector3 p1 = {player->position.x + sinf((float)i * 5.1f) * 0.25f,
                           player->position.y + 0.15f + FractFloat((float)i * 0.37f) * 0.5f, zz};
             Vector3 p2 = {p1.x, p1.y - 0.08f, p1.z + 0.3f};
-            DrawCapsule(p1, p2, 0.016f, 3, 6, Fade((Color){255, 170, 60, 255}, (1.0f - phase) * 0.5f));
+            EffCapsule(p1, p2, 0.016f, 3, 6, Fade((Color){255, 170, 60, 255}, (1.0f - phase) * 0.5f));
         }
     }
     if (fxExam) {
@@ -3515,11 +3736,11 @@ static void DrawPowerUpEffects(const Player *player)
             Vector3 pos = {player->position.x + cosf(a) * 0.85f,
                            player->position.y + 1.1f + sinf(powerAnimTime * 3.0f + (float)i) * 0.15f,
                            player->position.z + sinf(a) * 0.85f};
-            DrawSphereEx(pos, 0.045f, 6, 8, Fade((Color){255, 205, 60, 255}, 0.9f));
+            EffSphereEx(pos, 0.045f, 6, 8, Fade((Color){255, 205, 60, 255}, 0.9f));
         }
     }
     if (fxPass) {
-        DrawSphereWires(center, 1.12f, 6, 8, Fade((Color){40, 220, 160, 255}, 0.55f));
+        EffWireSphere(center, 1.12f, 6, 8, Fade((Color){40, 220, 160, 255}, 0.55f));
     }
     if (shatterTimeLeft > 0.0f) {
         float prog = 1.0f - shatterTimeLeft / PLAYER_SHATTER_DURATION;
@@ -3529,7 +3750,7 @@ static void DrawPowerUpEffects(const Player *player)
             Vector3 p1 = {center.x + cosf(a) * rr, center.y + sinf(a * 1.7f) * 0.7f * (0.4f + prog),
                           center.z + sinf(a) * rr};
             Vector3 p2 = {p1.x + cosf(a) * 0.12f, p1.y + 0.03f, p1.z + sinf(a) * 0.12f};
-            DrawCapsule(p1, p2, 0.014f, 3, 6, Fade((Color){40, 220, 160, 255}, (1.0f - prog) * 0.9f));
+            EffCapsule(p1, p2, 0.014f, 3, 6, Fade((Color){40, 220, 160, 255}, (1.0f - prog) * 0.9f));
         }
     }
     // 暈眩星圈：撞擊跌倒期間金色星環繞頭頂旋轉（隨跌倒包絡下降並後移）。
@@ -3544,20 +3765,20 @@ static void DrawPowerUpEffects(const Player *player)
         for (di = 0; di < 5; di++) {
             float a = powerAnimTime * 7.0f + (float)di * 1.2566371f;
             Vector3 pos = {headC.x + cosf(a) * 0.32f, headC.y + sinf(a * 1.3f) * 0.06f, headC.z + sinf(a) * 0.18f};
-            DrawSphereEx(pos, 0.035f, 5, 7, Fade((Color){255, 215, 80, 255}, 0.9f));
-            DrawCapsule((Vector3){pos.x - 0.05f, pos.y, pos.z}, (Vector3){pos.x + 0.05f, pos.y, pos.z},
+            EffSphereEx(pos, 0.035f, 5, 7, Fade((Color){255, 215, 80, 255}, 0.9f));
+            EffCapsule((Vector3){pos.x - 0.05f, pos.y, pos.z}, (Vector3){pos.x + 0.05f, pos.y, pos.z},
                         0.01f, 2, 5, Fade((Color){255, 215, 80, 255}, 0.7f));
         }
     }
     if (scholarshipBurstTimeLeft > 0.0f) {
         float prog = 1.0f - scholarshipBurstTimeLeft / PLAYER_BURST_DURATION;
-        DrawSphereWires(center, 0.3f + prog * 1.6f, 8, 12, Fade((Color){255, 215, 80, 255}, (1.0f - prog) * 0.6f));
+        EffWireSphere(center, 0.3f + prog * 1.6f, 8, 12, Fade((Color){255, 215, 80, 255}, (1.0f - prog) * 0.6f));
         for (i = 0; i < 12; i++) {
             float a = (float)i * 2.61799f;
             float rr = 0.3f + prog * 1.4f;
             Vector3 pos = {center.x + cosf(a) * rr, center.y + sinf(a * 2.3f) * 0.6f * prog,
                            center.z + sinf(a) * rr};
-            DrawSphereEx(pos, 0.04f, 6, 8, Fade((Color){255, 215, 80, 255}, (1.0f - prog) * 0.95f));
+            EffSphereEx(pos, 0.04f, 6, 8, Fade((Color){255, 215, 80, 255}, (1.0f - prog) * 0.95f));
         }
     }
 }
@@ -3575,7 +3796,7 @@ void DrawPlayer(const Player *player)
     primIndex[0] = 0; // 學生烘焙快取依呼叫序索引（每幀重置，先前幀已生成的槽位直接重用）
     DrawGroundShadow(player);
     DrawRigPlayer(player, &currentRigPose);
-    DrawPowerUpEffects(player); // 道具特效（護盾／波紋／殘影／星光／碎裂／噴發）
+    // 道具備援特效不在此畫：改由 PlayerDrawPowerUpEffects 於 GPScene 外另開 3D 段呼叫（見 player.h）。
     if (autoChaseEnabled) {
         DrawProfessorChaser(&autoChaser); // 內建追逐教授（緊追時出現在畫面下方右偏位置）
     }

@@ -78,6 +78,10 @@ int main(void)
         }
         BeginDrawing();
         GPScene(&game, &campus, camera, NULL);
+        // 玩家端備援道具特效在 GPScene 外另開 3D 段繪製（GP 管線內原生透明繪製會被吞），與組員效果疊加。
+        BeginMode3D(camera);
+        PlayerDrawPowerUpEffects(&game.player);
+        EndMode3D();
         PlayerDrawDangerOverlay(&game.player); // 紅色受傷暗角（2D 疊加，UI 在其上層不被遮擋）
         DrawUI(&game);
         EndDrawing();

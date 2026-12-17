@@ -63,6 +63,11 @@ float GetPlayerRunSpeed(void);
 // （跳高縮小變淡、滑行拉長加深、換道微幅偏移，在斜坡上亦貼地不閃爍）。
 void DrawPlayer(const Player *player);
 
+// 玩家端備援道具特效（3D，須在 BeginMode3D／EndMode3D 內呼叫）：與組員特效去重（同種只畫一次、
+// 不同種可疊加）。由 main 於 GPScene 結束後另開 3D 段呼叫（GP 管線內原生透明繪製會被吞，故不在
+// DrawPlayer 內畫）；直接呼叫 DrawPlayer 的舊路徑需自行在 3D 段內補呼本函式。
+void PlayerDrawPowerUpEffects(const Player *player);
+
 // ---- 地面（斜坡）高度查詢介面（由 main 接線，查不到時回退 0.0f）----
 // 回呼以 (x, viewZ) 查詢：viewZ 為玩家目前的世界 Z（玩家固定 0、追逐者在後方正值，
 // 里程換算由 main 依 game->distance 負責），回傳該 (x, viewZ) 處地面高度。
@@ -218,11 +223,12 @@ typedef enum {
     PLAYER_HIT_FATAL      // 狠撞：正面深撞實心物、斜坡側壁以外的正面高牆，直接死亡判定
 } PlayerHitClass;
 
-// 依目前玩家盒與障礙盒分類本次碰撞（供 gameplay／main 在結算前查詢，避免輕擦被直接判死）：
-// 狠撞 = 穩定同跑道無跳/滑正面深撞（X 穿透寬度 > 障礙寬度 55%）且非跳躍擦頂；其餘為輕擦。
-// previousBox 可為 NULL（無法判定換道中時僅以目前位置與目標跑道偏差判斷）。
-PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *obstacleBox,
-                                         const BoundingBox *previousBox);
+// 依進入面別分類本次碰撞（供 gameplay／main 在結算前查詢，避免輕擦被直接判死）：
+// currentBox／previousBox／obstacleBox 須同座標系（gameplay 里程座標：Z 向前為里程遞增方向）。
+// 狠撞 = 由前臉正面撞入（上一幀尚在障礙前、本幀已重疊且 X 重疊 >=0.30、Y 重疊 >0.30）；
+// 側面切入（換道進入側臉）與跳躍擦頂（縱向淺重疊）為輕擦；無上一幀資訊時以穿透比 55% 備援判定。
+PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *currentBox,
+                                         const BoundingBox *previousBox, const BoundingBox *obstacleBox);
 // 輕擦通知：無保護時進入危機 5.5 秒（踉蹌視覺不鎖操作、教授由畫面外跑入緊追、紅色暗角脈衝）；
 // 危機中再次輕擦 → 撲抓並判定致命（WasPlayerFatalHit 供 main 補結算）；有保護時僅抵擋不入危機。
 // 斜坡側壁擦撞與鍵盤 K 測試亦走此入口。

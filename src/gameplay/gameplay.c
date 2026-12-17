@@ -372,14 +372,24 @@ GameplayObstacleHit GameplayFindFirstObstacleHit(const GameplayMotion *motion,
     return FindFirstObstacleHit(motion, obstacles, obstacleCount, NULL);
 }
 
+// 金幣/道具所在里程的地面高度（經玩家模組地面查詢回呼；無回呼時為 0），
+// 讓斜坡/高台上的金幣與道具盒跟隨路面高度（玩家盒為絕對高度，在平台上才咬得住）。
+static float GroundYForMileage(float x, double mileage)
+{
+    float viewZ = (float)(gameplay.runDistance - mileage);
+    float g = GetPlayerGroundHeight(x, viewZ);
+    return isfinite(g) ? g : 0.0f;
+}
+
 static BoundingBox CoinBounds(const Coin *coin)
 {
     float x = LaneX(coin->lane);
     float z = coin->distance;
     float r = COIN_HALF_SIZE;
+    float cy = COIN_HEIGHT + GroundYForMileage(x, coin->distance);
     return (BoundingBox){
-        {x - r, COIN_HEIGHT - r, z - r},
-        {x + r, COIN_HEIGHT + r, z + r}
+        {x - r, cy - r, z - r},
+        {x + r, cy + r, z + r}
     };
 }
 
@@ -2043,6 +2053,7 @@ GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMot
 
     // 全部驗證完成才提交事件。新入口不讀取或延續舊入口的跨幀歷史。
     InitGameplay();
+    gameplay.runDistance = motion->currentDistance; // 金幣/道具盒地面偏移的參考里程（舊入口無分段推進）
     gameplay.previousCoinMotion.valid = false;
     result.processed = true;
     result.obstacle = first;
@@ -2053,8 +2064,16 @@ GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMot
         if (first.hit) {
             const BoundingBox *hitBox = (first.obstacleIndex >= 0 && first.obstacleIndex < obstacleCount)
                 ? &obstacles[first.obstacleIndex] : NULL;
+            BoundingBox curMileage = {{motion->currentPlayerBox.min.x, motion->currentPlayerBox.min.y,
+                                       motion->currentDistance - motion->currentPlayerBox.max.z},
+                                      {motion->currentPlayerBox.max.x, motion->currentPlayerBox.max.y,
+                                       motion->currentDistance - motion->currentPlayerBox.min.z}};
+            BoundingBox prevMileage = {{motion->previousPlayerBox.min.x, motion->previousPlayerBox.min.y,
+                                        motion->previousDistance - motion->previousPlayerBox.max.z},
+                                       {motion->previousPlayerBox.max.x, motion->previousPlayerBox.max.y,
+                                        motion->previousDistance - motion->previousPlayerBox.min.z}};
             PlayerHitClass cls = hitBox
-                ? PlayerClassifyObstacleHit(&game->player, hitBox, &motion->previousPlayerBox)
+                ? PlayerClassifyObstacleHit(&game->player, &curMileage, &prevMileage, hitBox)
                 : PLAYER_HIT_FATAL;
             bool prot = IsPlayerInvincible(&game->player) || GetPlayerPassCharges(&game->player) > 0;
             if (prot) {
@@ -2104,8 +2123,9 @@ static GameplayItemType DrawItemType(void)
 static BoundingBox ItemBounds(GameplayItem item)
 {
     float x = LaneX(item.lane);
-    return (BoundingBox){{x - 0.55f, ITEM_HEIGHT - 0.55f, item.distance - 0.45f},
-                         {x + 0.55f, ITEM_HEIGHT + 0.55f, item.distance + 0.45f}};
+    float cy = ITEM_HEIGHT + GroundYForMileage(x, item.distance);
+    return (BoundingBox){{x - 0.55f, cy - 0.55f, item.distance - 0.45f},
+                         {x + 0.55f, cy + 0.55f, item.distance + 0.45f}};
 }
 
 // 保守驗證站立路徑：每段可原道或換相鄰道。以 12 m/s 橫移、
@@ -2217,7 +2237,7 @@ static MileageBox PlayerAt(const GameplayStep *step, double elapsed, double dist
 // 玩家中心相對金幣做線段與球的首次相交，避免高速穿越磁力範圍。
 static double MagnetTime(MileageBox a, MileageBox b, const Coin *coin)
 {
-    double center[] = {LaneX(coin->lane), COIN_HEIGHT, coin->distance};
+    double center[] = {LaneX(coin->lane), COIN_HEIGHT + GroundYForMileage(LaneX(coin->lane), coin->distance), coin->distance};
     double vv = 0, pv = 0, outside = -MAGNET_RADIUS * MAGNET_RADIUS;
     double endOutside = outside, endSlope = 0;
     for (int i = 0; i < 3; i++) {
@@ -2334,7 +2354,10 @@ static void ResolveEvents(Game *game, const EventTimes *events, double t, Mileag
             result->passConsumed = true;
         } else if (!IsPlayerInDanger(&game->player) && !PlayerIsChaserOnScreen(&game->player) &&
                    !PlayerIsInScrapeGrace(&game->player) &&
-                   PlayerClassifyObstacleHit(&game->player, &obstacles[i].bounds, previousWorldBox) == PLAYER_HIT_LIGHT) {
+                   PlayerClassifyObstacleHit(&game->player,
+                       &(BoundingBox){{(float)player.min[0], (float)player.min[1], (float)player.min[2]},
+                                      {(float)player.max[0], (float)player.max[1], (float)player.max[2]}},
+                       previousWorldBox, &obstacles[i].bounds) == PLAYER_HIT_LIGHT) {
             // 輕擦且追逐者不在畫面中：不直接死亡，改走危機（blocked 本段不再重複判定，跨幀由寬限處理）。
             result->stumbleTriggered = true;
         } else {
