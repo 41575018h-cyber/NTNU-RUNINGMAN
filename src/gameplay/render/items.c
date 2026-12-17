@@ -5,37 +5,12 @@ static const Color hue[]={{24,138,255,255},{247,28,65,255},{255,85,6,255},
 
 static void coins(const GPFrame *f)
 {
-    // 近景保留浮雕。遠景共用旋轉後的八角輪廓，兩色三角扇一次送出。
-    Vector3 far[GP_COINS];
-    int count=0;
-    float limit=gp.quality>=HIGH?-12:-6;
-#ifdef GP_TEST
-    if(gpReference) limit=-66;
-#endif
+    // 遠近統一使用同一金幣模型（原遠景八角平面與近景浮雕金幣外觀不同、交界處會跳變，已移除 LOD 分流）。
     for(int j=0;j<f->coinCount && j<GP_COINS;j++){
         Vector3 p=f->coins[j];
         if(p.z>=3 || p.z<=-65) continue;
-        if(p.z>limit) GPCoin(p,.29f,f->coinSpin);
-        else far[count++]=p;
+        GPCoin(p,.29f,f->coinSpin);
     }
-    if(!count) return;
-    Vector3 rim[8];
-    float width=.29f*(.35f+.65f*fabsf(cosf(f->coinSpin*DEG2RAD)));
-    for(int i=0;i<8;i++) rim[i]=(Vector3){width*cosf(i*PI/4),.29f*sinf(i*PI/4),0};
-    rlBegin(RL_TRIANGLES);
-    for(int j=0;j<count;j++){
-        Vector3 c=far[j];
-        for(int i=0;i<8;i++){
-            Vector3 a=Vector3Add(c,rim[i]),b=Vector3Add(c,rim[(i+1)%8]);
-            rlColor4ub(255,248,130,255);
-            rlVertex3f(c.x,c.y,c.z);
-            rlColor4ub(255,i<4?185:114,0,255);
-            rlVertex3f(a.x,a.y,a.z);
-            rlVertex3f(b.x,b.y,b.z);
-        }
-    }
-    rlEnd();
-    rlDrawRenderBatchActive();
 }
 
 static void decorate(GPItem item,float t)

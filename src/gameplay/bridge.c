@@ -44,10 +44,8 @@ static bool advance(Game *game, CampusSystem *campus, float dt, GameplayRunResul
         if (!obs[i].active) continue;
         if (count == GAMEPLAY_MAX_OBSTACLES) return false;
         BoundingBox box = CampusGetObstacleBounds(&obs[i]);
-        // Player 的跳躍、滑行與拾取盒都以腳下路面為 Y = 0；Z 保持絕對里程。
-        float ground = CampusGetSurfaceHeightAt(campus, obs[i].x, obs[i].z);
-        box.min.y -= ground;
-        box.max.y -= ground;
+        // 座標契約（與玩家模組一致）：Player.position.y 為絕對高度（著地時貼合 groundY），
+        // 障礙盒 Y 亦為絕對高度（校園已依斜坡/平台高度放置），直接送判定不扣地面高度；Z 保持絕對里程。
         boxes[count++] = (GameplayObstacle){obs[i].id, box};
         through = fmaxf(through, box.max.z);
     }
@@ -67,7 +65,12 @@ static bool advance(Game *game, CampusSystem *campus, float dt, GameplayRunResul
     if (r.itemsCollected) {
         pickupAge = 0;
         pickupMask = 0;
-        for(int i=0;i<r.itemsCollected;i++) pickupMask |= 1u<<r.pickups[i];
+        // 獎學金已由玩法入帳，這裡只觸發角色動作；HUD 與音效由 SetUIItems 統一處理。
+        for (int i = 0; i < r.itemsCollected; i++) {
+            pickupMask |= 1u << r.pickups[i];
+            if (r.pickups[i] == ITEM_SCHOLARSHIP)
+                ApplyPlayerPowerUp(player, PLAYER_POWERUP_SCHOLARSHIP);
+        }
     }
     // 只讀取核心狀態的下降沿。暫停、選單與死亡不推進演出。
     GPFrame now;
@@ -93,11 +96,16 @@ static bool advance(Game *game, CampusSystem *campus, float dt, GameplayRunResul
                  r.itemsCollected ? pickupMask : 0, current, r.passConsumed, r.shieldBlocks,
                  r.fatalObstacleId, stats.coins, stats.score);
     }
-    if (r.shieldBlocks) hitAge = 0;
-    if (r.fatalHit) {
-        TriggerPlayerHit(player);
-        NotifyUI(UI_HIT);
+    if (r.shieldBlocks) {
+        hitAge = 0;
+        PlayerNotifyShieldBlock(player); // 護盾抵擋反應（彈開回穩/受震後仰，不再消耗保護）
     }
+    if (r.stumbleTriggered) {
+        PlayerTriggerStumbleDanger(player); // 輕擦進入危機（或保護抵擋反應），不直接死亡
+    }
+    if (r.fatalHit) TriggerPlayerHit(player);
+    // 同一步可能先輕擦再撞上另一個障礙物，撞擊音只播一次。
+    if (r.stumbleTriggered || r.fatalHit) NotifyUI(UI_HIT);
     return true;
 }
 
@@ -180,7 +188,7 @@ void GPPrepare(const Game *game, float dt)
 static void placeOnCampus(GPFrame *frame, const CampusSystem *campus, float distance, float ground)
 {
     frame->groundY = ground;
-    frame->center.y += ground;
+    // center 為玩家盒中心（絕對高度，與玩家模組契約一致），不另加地面高度避免雙重偏移。
     for (int i = 0; i < frame->count; i++) {
         Vector3 *p = &frame->items[i].position;
         p->y += CampusGetSurfaceHeightAt(campus, p->x, distance - p->z);
@@ -198,16 +206,12 @@ static void placeOnCampus(GPFrame *frame, const CampusSystem *campus, float dist
 void GPScene(const Game *game, const CampusSystem *campus, Camera3D camera, const GPFrame *preview)
 {
     float ground = CampusGetSurfaceHeightAt(campus, game->player.position.x, game->distance);
-    camera.position.y += ground;
-    camera.target.y += ground;
+    // 玩家位置為絕對高度（著地貼合 groundY），不再以地面高度平移玩家或相機（相機跟隨由 main 處理）。
     if (ready) GPBegin(SKYBLUE);
     else ClearBackground(SKYBLUE);
     BeginMode3D(camera);
     DrawCampusWithSystem(campus, game->distance);
-    rlPushMatrix();
-    rlTranslatef(0, ground, 0);
     DrawPlayer(&game->player);
-    rlPopMatrix();
     GPFrame frame;
     if (!preview || !ready) {
         GameplaySnapshot(game, &frame);
@@ -222,9 +226,7 @@ void GPScene(const Game *game, const CampusSystem *campus, Camera3D camera, cons
         GPDraw(preview, camera);
     } else {
         GameplayDrawLegacy(&frame);
-        BoundingBox box = PlayerBounds(&game->player);
-        box.min.y += ground;
-        box.max.y += ground;
+        BoundingBox box = PlayerBounds(&game->player); // 絕對高度盒，直接使用
         DrawStudentIdShield(game, box, camera.position);
     }
     EndMode3D();

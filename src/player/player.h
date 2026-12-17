@@ -46,7 +46,8 @@ float GetPlayerRunSpeed(void);
 // 以純 C99 + raylib 基本幾何（不讀取任何外部模型檔案）建立階層骨架的師大男學生：
 // 骨盆 Root -> 胸腔 Spine -> 頸／頭、肩 -> 肘 -> 手；骨盆 -> 髖 -> 膝 -> 踝，
 // 每關節以 rlPushMatrix／rlPopMatrix 建立父子矩陣，膠囊與關節球保證彎曲不破洞，
-// 站姿總高約 1.75 公尺、腳底踩在 Y = 0.0f；以成人解剖比例為基準塑形：
+// 站姿總高約 1.75 公尺、著地時腳底貼合地面高度 groundY（斜坡隨坡面起伏起落，
+// 以 SetPlayerGroundHeightQuery 查詢、未設定回退 0.0f）；以成人解剖比例為基準塑形：
 // 約 7.5 頭身鏈長（頭高約 0.235 公尺、骨盆直立約 0.98），肩寬 ±0.215、髖距 ±0.105；
 // 穿著為極深咖啡色短髮、白色長袖T恤（藍灰領口／袖口飾邊，配色簡潔不花俏）、
 // 藍色牛仔長褲與白色運動鞋（布鞋底整體灰色）；
@@ -58,8 +59,23 @@ float GetPlayerRunSpeed(void);
 // 動作切換（奔跑／跳躍／急墜／滑行／落地／起身）由全關節指數平滑銜接
 // （約 0.12 秒達 95% 目標值），絕無一幀瞬移站直；保留三跑道切換（含空中換道）、
 // 換道側傾、起跳蓄力／彈性拉伸／落地擠壓，以及正下方地面（Y = 0.01）
-// 隨高度與動作變形的四層柔邊接地陰影（跳高縮小變淡、滑行拉長加深、換道微幅偏移）。
+// 隨離地高度（y - groundY）與動作變形的四層柔邊接地陰影，繪於 groundY + 0.02f
+// （跳高縮小變淡、滑行拉長加深、換道微幅偏移，在斜坡上亦貼地不閃爍）。
 void DrawPlayer(const Player *player);
+
+// 玩家端備援道具特效（3D，須在 BeginMode3D／EndMode3D 內呼叫）：與組員特效去重（同種只畫一次、
+// 不同種可疊加）。由 main 於 GPScene 結束後另開 3D 段呼叫（GP 管線內原生透明繪製會被吞，故不在
+// DrawPlayer 內畫）；直接呼叫 DrawPlayer 的舊路徑需自行在 3D 段內補呼本函式。
+void PlayerDrawPowerUpEffects(const Player *player);
+
+// ---- 地面（斜坡）高度查詢介面（由 main 接線，查不到時回退 0.0f）----
+// 回呼以 (x, viewZ) 查詢：viewZ 為玩家目前的世界 Z（玩家固定 0、追逐者在後方正值，
+// 里程換算由 main 依 game->distance 負責），回傳該 (x, viewZ) 處地面高度。
+// 未設定回呼（舊入口／測試）時一律回傳 0.0f，行為與舊版地面 Y = 0 完全相同。
+typedef float (*PlayerGroundHeightQuery)(float x, float viewZ);
+void SetPlayerGroundHeightQuery(PlayerGroundHeightQuery query);
+// 以目前已設定的回呼查詢地面高度（無回呼時 0.0f），供 main 相機隨坡跟隨與偵錯使用。
+float GetPlayerGroundHeight(float x, float viewZ);
 
 // 依目前位置與大小即時計算碰撞盒，不快取結果，
 // 因此角色移動、跳躍或滑行後呼叫都會得到更新後的 BoundingBox。
@@ -107,10 +123,14 @@ void ResetPlayerHit(Player *player);
 // 若要連位置一併重置，請改呼叫 InitPlayer。
 void ResetPlayerAnimation(Player *player);
 
-// ---- 六種道具（優先讀取組員 gameplay 的 GetGameplayItemStats 統計，特效以其剩餘時間為主、本地計時為備援）----
+// ---- 六種道具（優先讀取組員 gameplay 的 GetGameplayItemStats 統計；3D 特效去重：組員
+// DrawGameplay（磁鐵波紋／速度線／考卷星光／通行證六角罩＋碎裂／獎學金噴發）與
+// DrawStudentIdShield（學生證藍盾，須由 main 在 DrawPlayer 後呼叫）為正式特效來源時，
+// 本模組只在本地計時備援（組員剩餘為 0）時畫同類備援特效，避免雙重疊加；角色動作反應
+// （免疫彈開回穩、通行證受震後仰、能量加速跨步前傾、獎學金輕快躍動）則恆由本模組負責）----
 //整合方式（供隊長／組員串接）：
 //  正式入口 GameplayProcessRun 已結算拾取／抵擋／吸金／計分，本模組查詢自動同步其狀態；
-//  若主程式仍走舊入口，可用 ApplyPlayerPowerUp 直接驅動玩家端特效與保護。
+//  若主程式仍走舊入口，可用 ApplyPlayerPowerUp 直接驅動玩家端備援特效與保護。
 //  碰撞發生時維持呼叫 TriggerPlayerHit（學生證免疫優先、不消耗次數；通行證次之、消耗 1 次並碎裂）；
 //  獎學金噴發由 ApplyPlayerPowerUp(SCHOLARSHIP) 或主程式於拾取時呼叫觸發；
 //  暫停時 main 不呼叫 UpdatePlayer，全部道具特效自動凍結；死亡／重開呼叫 InitPlayer 清除。
@@ -145,6 +165,8 @@ bool WasPlayerScholarshipTriggered(const Player *player);
 // 嘗試以保護（學生證優先，其次通行證）抵擋一次碰撞：抵擋成功回傳 true（通行證消耗並碎裂）。
 // gameplay 可二擇一：呼叫本函式（成功則不要再呼叫 TriggerPlayerHit），或只呼叫 TriggerPlayerHit（內部同樣抵擋）。
 bool PlayerAbsorbsHit(Player *player);
+// 通知護盾已抵擋一次撞擊（gameplay 已消耗保護）：僅呈現彈開回穩（學生證）或受震後仰（通行證），不再次消耗。
+void PlayerNotifyShieldBlock(Player *player);
 
 // ---- 追逐女生（比照地鐵跑酷保安追逐機制；外型：白短袖＋黑長裙＋包子頭髮簪，
 // 左手提塑膠袋、右手提貓籠，約 3000 圖元與學生同數；型別與函式名維持 ProfessorChaser 相容）----
@@ -160,7 +182,10 @@ typedef struct {
     float chaseDistance;       // 緊追目標距離（開局 +0.82（0.75~0.90）；絆倒/K 重追 +0.80）
     float slideTimeLeft;       // 低頭閃避剩餘時間
     float grabTimeLeft;        // 撲抓動作剩餘時間
-    float runInTimeLeft;       // 畫面外跑入剩餘時間（>0 時追逐者從玩家後方遠處跑近，到達才撲抓）
+    float runInTimeLeft;       // 畫面外跑入剩餘時間（>0 時追逐者從玩家後方遠處跑近）
+    bool runInCatch;           // 跑入到達行為：true 撲抓並設定 IsPlayerCaught；false 僅進入緊追（危機召回）
+    float groundY;             // 最近一次合法接受的地面高度（違法側牆/正面牆不更新，見斜坡規則）
+    float slopePitchDeg;       // 斜坡傾斜反應（平滑後坡度角：上坡正、下坡負，繪製時套用小幅傾斜）
     float retreatSpeed;        // 無緊追時退後加速值
     bool started;              // 是否已生成（首次 Update 時出現在玩家後方 +1.25）
     bool active;               // 追逐流程是否進行中
@@ -190,5 +215,43 @@ void SetProfessorAutoChaseEnabled(bool enabled);
 void PlayerTriggerStumble(Player *player);
 // 追逐者已撲抓玩家（gameplay／main 據此切換 GAME_OVER）。
 bool IsPlayerCaught(const Player *player);
+
+// ---- 危機狀態（Danger / Stumble，《地鐵跑酷》式：輕擦不死、危機中再碰才被抓）----
+// 保護優先序：學生證免疫（完全不進入危機）＞ 校園通行證（抵擋一次並碎裂，不死也不被抓）。
+typedef enum {
+    PLAYER_HIT_LIGHT = 0, // 輕擦：進入危機（換道側擦／跳躍擦頂／穿透比 <=55% 的邊緣），不直接死亡
+    PLAYER_HIT_FATAL      // 狠撞：正面深撞實心物、斜坡側壁以外的正面高牆，直接死亡判定
+} PlayerHitClass;
+
+// 依進入面別分類本次碰撞（供 gameplay／main 在結算前查詢，避免輕擦被直接判死）：
+// currentBox／previousBox／obstacleBox 須同座標系（gameplay 里程座標：Z 向前為里程遞增方向）。
+// 狠撞 = 由前臉正面撞入（上一幀尚在障礙前、本幀已重疊且 X 重疊 >=0.30、Y 重疊 >0.30）；
+// 側面切入（換道進入側臉）與跳躍擦頂（縱向淺重疊）為輕擦；無上一幀資訊時以穿透比 55% 備援判定。
+PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *currentBox,
+                                         const BoundingBox *previousBox, const BoundingBox *obstacleBox);
+// 輕擦通知：無保護時進入危機 5.5 秒（踉蹌視覺不鎖操作、教授由畫面外跑入緊追、紅色暗角脈衝）；
+// 危機中再次輕擦 → 撲抓並判定致命（WasPlayerFatalHit 供 main 補結算）；有保護時僅抵擋不入危機。
+// 斜坡側壁擦撞與鍵盤 K 測試亦走此入口。
+void PlayerTriggerStumbleDanger(Player *player);
+// 目前是否處於危機狀態（dangerTimer > 0 且教授緊追流程中）。
+bool IsPlayerInDanger(const Player *player);
+// 追逐者目前是否在畫面中（已生成、可見且位於玩家後方 6 公尺內）：
+// 在畫面中時任何輕擦都直接被抓（不需兩次）；不在畫面中時輕擦才進入危機並由她跑入。
+bool PlayerIsChaserOnScreen(const Player *player);
+// 危機剩餘秒數（0 表示非危機）。
+float GetPlayerDangerTimeLeft(const Player *player);
+// 進入危機瞬間的相機微晃偏移（世界單位，振幅約 ±0.07／0.10 公尺、約 0.5 秒衰減至 0；非危機回傳零向量）。
+// main 依此同時偏移 camera.position 與 camera.target（僅位置平移，不改視角、不干擾操作）。
+Vector2 PlayerGetDangerShakeOffset(const Player *player);
+// 輕擦後短暫脫離寬限中（gameplay 據此避免同一個障礙物連續幀重複觸發）。
+bool PlayerIsInScrapeGrace(const Player *player);
+// 本幀是否發生玩家端判定的致命撞擊（正面牆／危機二次失誤），供 main 在 gameplay 未結算時補 GameOver。
+bool WasPlayerFatalHit(const Player *player);
+
+// 紅色受傷暗角（純 2D 視覺，不影響操作）：256x256 徑向漸層只生成一次，PlayerUnload 時釋放。
+// 應於 EndMode3D() 之後、DrawUI() 之前呼叫（UI 文字在上層不被遮擋）；暫停時依凍結的剩餘時間定格。
+void PlayerDrawDangerOverlay(const Player *player);
+// 釋放紅色暗角貼圖等本模組 GPU 資源（CloseWindow 前呼叫一次）。
+void PlayerUnload(void);
 
 #endif
