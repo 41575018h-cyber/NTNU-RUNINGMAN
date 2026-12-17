@@ -18,44 +18,49 @@ static void ResetRun(Game *game, CampusSystem *campus, GameState state)
 static void UpdateRun(Game *game, CampusSystem *campus, float dt)
 {
     Player *player = &game->player;
-    // 撞擊動畫期間停止前進，避免重複碰撞或繼續得分。
-    if (IsPlayerHit(player)) {
-        UpdatePlayerInGame(game, dt);
-        if (!IsPlayerHit(player)) GameplayGameOver(game);
-        return;
-    }
-
     float previousDistance = game->distance;
     BoundingBox previousBox = PlayerBounds(player);
+
     UpdatePlayerInGame(game, dt);
     if (WasPlayerJumpStarted(player)) NotifyUI(UI_JUMP);
     if (WasPlayerSlideStarted(player)) NotifyUI(UI_SLIDE);
 
     game->distance += game->speed * dt;
-    // CampusUpdateWorld 會自行加上本幀位移，因此傳入幀初里程。
-    CampusUpdateWorld(campus, previousDistance, game->speed, dt);
-    UpdateGameplay(game, dt);
+    CampusUpdateWorld(campus, game->distance, game->speed, dt);
 
     BoundingBox currentBox = PlayerBounds(player);
     BoundingBox boxes[CAMPUS_MAX_OBSTACLES];
     int count = 0;
-    float knownThrough = game->distance;
-    int total;
+    // 已知區域至少涵蓋最後一個有效障礙盒的終點，供金幣生成與碰撞共用。
+    float knownThrough = NAN;
+    int total = 0;
     const CampusObstacle *obstacles = CampusGetObstacles(campus, &total);
     for (int i = 0; i < total; i++) {
         if (!obstacles[i].active) continue;
         // 校園障礙盒的 Z 已是絕對里程，碰撞和金幣生成共用同一份資料。
         BoundingBox box = CampusGetObstacleBounds(&obstacles[i]);
-        if (GameplaySweepHit(previousBox, previousDistance, currentBox,
-                             game->distance, box, NULL)) {
-            TriggerPlayerHit(player);
-            NotifyUI(UI_HIT);
-            return;
-        }
         boxes[count++] = box;
-        knownThrough = fmaxf(knownThrough, obstacles[i].z);
+        knownThrough = fmaxf(knownThrough, box.max.z);
     }
-    GameplayUpdateCoins(game, currentBox, boxes, count, knownThrough);
+
+    GameplayMotion motion = {
+        .hasPrevious = true,
+        .previousPlayerBox = previousBox,
+        .previousDistance = previousDistance,
+        .currentPlayerBox = currentBox,
+        .currentDistance = game->distance
+    };
+    // 正式入口每幀只呼叫一次，統一處理金幣收集、障礙碰撞與 Game Over。
+    GameplayFrameResult result = GameplayProcessFrame(game, dt, &motion, boxes, count, knownThrough);
+    if (!result.processed) {
+        game->distance = previousDistance;
+        return;
+    }
+    if (result.gameOverTriggered) {
+        // 碰撞反應與音效只在首次命中時觸發一次，結算已由 Gameplay 完成。
+        TriggerPlayerHit(player);
+        NotifyUI(UI_HIT);
+    }
 }
 
 static bool UpdateGame(Game *game, CampusSystem *campus, float dt)
@@ -71,6 +76,9 @@ static bool UpdateGame(Game *game, CampusSystem *campus, float dt)
         case UI_QUIT: return false;
         case UI_NONE:
             if (game->state == GAME_RUNNING) UpdateRun(game, campus, dt);
+            // 結算畫面期間讓碰撞後仰動畫播完，不推進遊戲里程或玩法。
+            else if (game->state == GAME_OVER && IsPlayerHit(&game->player))
+                UpdatePlayer(&game->player, dt);
             break;
     }
 
