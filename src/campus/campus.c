@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "campus.h"
 #include "core/game.h"
@@ -501,6 +502,25 @@ static int CampusRandRange(CampusSystem *campus, int minVal, int maxVal) {
     return minVal + (int)(CampusNextRand(campus) % span);
 }
 
+// 每局開局用新的種子，讓障礙物、斜坡、地標與分區順序都不一樣。
+// 保留 CampusResetWorld 的 seed 參數給需要重現固定地圖的測試使用。
+static unsigned int CampusMakeRunSeed(void) {
+    static unsigned int counter = 0;
+    counter++;
+    unsigned int t = (unsigned int)(GetTime() * 1000.0);
+    unsigned int seed = (unsigned int)time(NULL) * 2654435761u;
+    seed ^= (unsigned int)clock() * 2246822519u;
+    seed ^= t * 3266489917u;
+    seed ^= counter * 668265263u;
+    // 做幾次混合，避免同一秒內重開時低 bits 太接近
+    seed ^= seed >> 16;
+    seed *= 0x7feb352du;
+    seed ^= seed >> 15;
+    seed *= 0x846ca68bu;
+    seed ^= seed >> 16;
+    return seed ? seed : counter;
+}
+
 static void CampusClearElevatedRamps(void) {
     gElevatedRampCount = 0;
     for (int i = 0; i < CAMPUS_MAX_ELEVATED_RAMP_SEGMENTS; i++) {
@@ -572,8 +592,9 @@ static void CampusEnsureElevatedRampsAhead(CampusSystem *campus, float currentDi
     }
 
     while (nextStartZ < d + 180.0f && gElevatedRampCount < CAMPUS_MAX_ELEVATED_RAMP_SEGMENTS) {
-        int pattern = (int)llroundf(nextStartZ / 48.0f) % 4;
-        int lane = (pattern == 0) ? 99 : ((pattern == 1) ? -1 : ((pattern == 2) ? 0 : 1));
+        // 每座斜坡的車道用亂數決定，不再依照距離固定循環
+        int pick = CampusRandRange(campus, 0, 3);
+        int lane = (pick == 0) ? 99 : (pick - 2);  // 0->99 全線, 1->-1 左, 2->0 中, 3->1 右
         CampusAddElevatedRamp(campus, lane, nextStartZ, 2.4f);
         nextStartZ += 92.0f;
     }
@@ -1031,10 +1052,12 @@ static void DrawFogBandedSlab(float cx, float y, float width, float height,
     }
 }
 
-static MapSegment GetCurrentMapSegment(float distance, float segLen) {
+static MapSegment GetCurrentMapSegment(const CampusSystem *campus, float distance, float segLen) {
     float d = SanitizeDistance(distance);
     int segIndex = (int)llroundf(floorf(d / segLen));
-    ZoneType zType = (ZoneType)(abs(segIndex) % ZONE_COUNT);
+    int zoneIndex = campus ? campus->zoneOrder[abs(segIndex) % ZONE_COUNT] : (abs(segIndex) % ZONE_COUNT);
+    if (zoneIndex < 0 || zoneIndex >= ZONE_COUNT) zoneIndex = abs(segIndex) % ZONE_COUNT;
+    ZoneType zType = (ZoneType)zoneIndex;
     int variant = abs(segIndex) / ZONE_COUNT;
 
     MapSegment seg;
@@ -1518,9 +1541,10 @@ static void DrawSideWindowZ(float wx, float wy, float faceZ, float frameW, Color
     DrawCubeShaded((Vector3){ wx, wy, faceZ + 0.12f }, frameW * 0.74f, frameW * 0.98f, 0.12f, glassCol);
 }
 
-static void DrawDenseSideStreetBlocks(float scrollMod) {
+static void DrawDenseSideStreetBlocks(const CampusSystem *campus, float scrollMod) {
     float period = 32.0f;
     float s = fmodf(scrollMod, period);
+    int visualSalt = campus ? (int)(campus->visualSeed % 10000u) : 0;
 
     const Color wallPalette[4] = {
         { 244, 228, 202, 255 },
@@ -1536,7 +1560,7 @@ static void DrawDenseSideStreetBlocks(float scrollMod) {
         // 側街建築最遠會延伸到 z - 21.5；把剔除線放到霧化視距之外，
         // 避免遠處街屋在還沒完全被霧蓋住時突然消失。
         if (z - 16.0f < -185.0f) break;
-        int seed = (int)llroundf((float)k + floorf(scrollMod / period));
+        int seed = visualSalt + (int)llroundf((float)k + floorf(scrollMod / period));
         float fog = ComputeViewZFog(z);
 
         // 側街區塊從 ±22.5 外移到 ±30，避免和行政大樓（x -24.4 ~ -10.6）互相穿插
@@ -1603,7 +1627,8 @@ static void DrawDenseSideStreetBlocks(float scrollMod) {
     }
 }
 
-static void DrawTreesGrassAndFlowerBeds(float scrollMod, float distance, ZoneType zone) {
+static void DrawTreesGrassAndFlowerBeds(const CampusSystem *campus, float scrollMod, float distance, ZoneType zone) {
+    int visualSalt = campus ? (int)(campus->visualSeed % 10000u) : 0;
     Color lawnBase = (zone == ZONE_GARDEN)
         ? (Color){ 138, 214, 92, 255 }
         : (Color){ 126, 204, 86, 255 };
@@ -1618,7 +1643,7 @@ static void DrawTreesGrassAndFlowerBeds(float scrollMod, float distance, ZoneTyp
         float baseZ = 8.0f - (float)k * period;
         float z = baseZ + s;
         if (z < -150.0f) break;
-        int seed = (int)llroundf((float)k + floorf(scrollMod / period));
+        int seed = visualSalt + (int)llroundf((float)k + floorf(scrollMod / period));
         float sides[2] = { -15.5f, 15.5f };
 
         for (int sIdx = 0; sIdx < 2; sIdx++) {
@@ -3060,6 +3085,7 @@ void InitCampus(CampusSystem *campus) {
     campus->recycleBehindDistance = 40.0f;
     campus->viewAheadDistance = 220.0f;
     campus->rngState = 20261213u;
+    campus->visualSeed = 20261213u;
     campus->nextObstacleId = 1;
     campus->obstacleCount = 0;
 
@@ -3069,7 +3095,7 @@ void InitCampus(CampusSystem *campus) {
     campus->style.accentColor = (Color){ 166, 42, 42, 255 };
     campus->style.roofColor = (Color){ 46, 72, 110, 255 };
 
-    CampusResetWorld(campus, 20261213u);
+    CampusResetWorld(campus, CampusMakeRunSeed());
 }
 
 void CampusResetWorld(CampusSystem *campus, unsigned int seed) {
@@ -3080,12 +3106,33 @@ void CampusResetWorld(CampusSystem *campus, unsigned int seed) {
     campus->obstacleCount = 0;
     CampusClearElevatedRamps();
 
+    // 每局重新打亂 13 個地標的出場順序；全部地標仍會在 13 段內各出現一次。
+    for (int i = 0; i < CAMPUS_LANDMARK_COUNT; i++) {
+        campus->landmarkOrder[i] = i;
+    }
+    for (int i = CAMPUS_LANDMARK_COUNT - 1; i > 0; i--) {
+        int j = CampusRandRange(campus, 0, i);
+        int tmp = campus->landmarkOrder[i];
+        campus->landmarkOrder[i] = campus->landmarkOrder[j];
+        campus->landmarkOrder[j] = tmp;
+    }
+    for (int i = 0; i < ZONE_COUNT; i++) {
+        campus->zoneOrder[i] = i;
+    }
+    for (int i = ZONE_COUNT - 1; i > 0; i--) {
+        int j = CampusRandRange(campus, 0, i);
+        int tmp = campus->zoneOrder[i];
+        campus->zoneOrder[i] = campus->zoneOrder[j];
+        campus->zoneOrder[j] = tmp;
+    }
+    campus->visualSeed = CampusNextRand(campus);
+
     for (int i = 0; i < CAMPUS_MAX_CHUNKS; i++) {
         campus->chunks[i].active = true;
         campus->chunks[i].chunkIndex = i;
         campus->chunks[i].zStart = -(float)(i + 1) * campus->segmentLength;
         campus->chunks[i].zEnd = -(float)i * campus->segmentLength;
-        campus->chunks[i].landmark = (CampusLandmarkType)(i % CAMPUS_LANDMARK_COUNT);
+        campus->chunks[i].landmark = (CampusLandmarkType)campus->landmarkOrder[i % CAMPUS_LANDMARK_COUNT];
     }
     for (int i = 0; i < CAMPUS_MAX_OBSTACLES; i++) {
         campus->obstacles[i].active = false;
@@ -3114,7 +3161,7 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
     float segLen = (campus->segmentLength > 4.0f) ? campus->segmentLength : 48.0f;
     float scrollMod = fmodf(d, segLen);
     int baseCycle = (int)llroundf(floorf(d / segLen));
-    MapSegment activeSeg = GetCurrentMapSegment(d, segLen);
+    MapSegment activeSeg = GetCurrentMapSegment(campus, d, segLen);
 
     EnsureCampusSignTextures();
 
@@ -3123,7 +3170,7 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
     for (int slot = 0; slot < 4; slot++) {
         float zFront = 12.0f - (float)slot * segLen + scrollMod;
         int landmarkIdx = baseCycle + slot;
-        CampusLandmarkType lm = (CampusLandmarkType)(abs(landmarkIdx) % CAMPUS_LANDMARK_COUNT);
+        CampusLandmarkType lm = (CampusLandmarkType)campus->landmarkOrder[abs(landmarkIdx) % CAMPUS_LANDMARK_COUNT];
         CampusRegisterLandmarkFootprints(lm, abs(landmarkIdx), zFront);
     }
 
@@ -3131,8 +3178,8 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
 
     DrawRoadAndTiles(campus, scrollMod, activeSeg.type);
     DrawSunlightAvenue(scrollMod);
-    DrawDenseSideStreetBlocks(scrollMod);
-    DrawTreesGrassAndFlowerBeds(scrollMod, d, activeSeg.type);
+    DrawDenseSideStreetBlocks(campus, scrollMod);
+    DrawTreesGrassAndFlowerBeds(campus, scrollMod, d, activeSeg.type);
     DrawStreetLampsAndBenches(scrollMod);
     DrawRoadsideNtnuSigns(d);
     DrawElevatedRampsAtDistance(campus, d);
@@ -3144,7 +3191,7 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
         if (zFront - 48.0f > 10.0f) continue;
         if (zFront - 48.0f < -165.0f) continue;
         int landmarkIdx = baseCycle + slot;
-        CampusLandmarkType lm = (CampusLandmarkType)(abs(landmarkIdx) % CAMPUS_LANDMARK_COUNT);
+        CampusLandmarkType lm = (CampusLandmarkType)campus->landmarkOrder[abs(landmarkIdx) % CAMPUS_LANDMARK_COUNT];
         int variant = abs(landmarkIdx);
 
         switch (lm) {
