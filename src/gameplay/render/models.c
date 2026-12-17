@@ -123,10 +123,13 @@ static void draw(int k,Vector3 p,float scale,float angle,bool far)
     }
 }
 
-void GPModel(GPItem item,bool far,float angle)
+void GPModel(GPItem item,bool far,float time)
 {
     int k=item.type;
     if(!base[k].meshCount){GameplayFallback(item);return;}
+    item.position.y+=.1f*sinf(PI*time);
+    // 跑道上減少側轉，避免薄卡短暫消失。
+    float angle=24*sinf(PI*time/3);
     if(k==4) item.position.y-=.19f;
     draw(k,item.position,k==4?.9f:1,angle,far);
 }

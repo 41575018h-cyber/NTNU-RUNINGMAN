@@ -11,9 +11,12 @@ if errorlevel 1 (
 )
 
 if not exist build mkdir build
-gcc -std=c99 -Wall -Wextra -Wpedantic -Isrc ^
+gcc -std=c99 -O2 -Wall -Wextra -Wpedantic -Isrc ^
     src/main.c src/player/player.c src/campus/campus.c ^
-    src/gameplay/gameplay.c src/ui/ui.c ^
+    src/gameplay/gameplay.c src/gameplay/bridge.c src/ui/ui.c ^
+    src/gameplay/render/renderer.c src/gameplay/render/models.c ^
+    src/gameplay/render/items.c src/gameplay/render/skills.c ^
+    src/gameplay/render/particles.c src/gameplay/render/pipeline.c ^
     -o build/NTNU-RUNINGMAN.exe -lraylib -lopengl32 -lgdi32 -lwinmm -lm
 if errorlevel 1 exit /b 1
 

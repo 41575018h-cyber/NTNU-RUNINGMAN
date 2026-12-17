@@ -27,7 +27,6 @@
 #define ITEM_START 45.0f
 #define ITEM_LOOKAHEAD 120.0f
 #define ITEM_RECYCLE 6.0f
-#define ITEM_HEIGHT 1.1f
 #define MAGNET_RADIUS 5.0
 #define COIN_FLIGHT_SECONDS 0.38
 #define SCHOLARSHIP_SECONDS 1.15
@@ -1812,6 +1811,8 @@ Model GameplayCard(void) { return studentCard; }
 void GameplayFallback(GPItem item)
 {
     float x=item.position.x,z=item.position.z;
+    rlPushMatrix();
+    rlTranslatef(0, item.position.y - ITEM_HEIGHT, 0);
     switch(item.type){
         case ITEM_STUDENT_ID: DrawStudentId(x,z); break;
         case ITEM_CREDIT_MAGNET: DrawCreditMagnet(x,z); break;
@@ -1821,6 +1822,7 @@ void GameplayFallback(GPItem item)
         case ITEM_SCHOLARSHIP: DrawScholarship(x,z); break;
         default: break;
     }
+    rlPopMatrix();
 }
 
 void GameplayLabels(Vector3 center,bool exam,float prize)
@@ -1858,42 +1860,37 @@ void GameplaySnapshot(const Game *game,GPFrame *out)
 void DrawGameplay(const Game *game)
 {
     if (!game || game->state == GAME_MENU || !ValidDistance(game->distance)) return;
+    GPFrame frame;
+    GameplaySnapshot(game, &frame);
+    GameplayDrawLegacy(&frame);
+}
 
+void GameplayDrawLegacy(const GPFrame *frame)
+{
     // 圓柱軸從 +Z 朝 +X 旋轉，兩端各距中心半個厚度。
     float angle = (float)(gameplay.coinSpinTime / COIN_SPIN_PERIOD) * 2.0f * PI;
     float dx = sinf(angle) * COIN_THICKNESS * 0.5f;
     float dz = cosf(angle) * COIN_THICKNESS * 0.5f;
-    for (int i = 0; i < MAX_COINS; i++) {
-        const Coin *coin = &gameplay.coins[i];
-        if (!coin->active) continue;
-
-        // 直接取世界碰撞盒中心，避免繪圖和拾取各算一套座標。
-        BoundingBox box = GameplayToWorldBounds(CoinBounds(coin), game->distance);
-        Vector3 center = {
-            (box.min.x + box.max.x) * 0.5f,
-            (box.min.y + box.max.y) * 0.5f,
-            box.min.z * 0.5f + box.max.z * 0.5f
-        };
+    for (int i = 0; i < frame->coinCount; i++) {
+        Vector3 center = frame->coins[i];
         Vector3 back = {center.x - dx, center.y, center.z - dz};
         Vector3 front = {center.x + dx, center.y, center.z + dz};
         DrawCylinderEx(back, front, COIN_RADIUS, COIN_RADIUS, 32, GOLD);
     }
-    for (int i = 0; i < gameplay.itemCount; i++) {
-        GameplayItem item = gameplay.items[i];
-        float x = LaneX(item.lane), z = game->distance - item.distance;
-        if (item.type == ITEM_STUDENT_ID && (studentCard.meshCount || (cardFront.id && cardBack.id)))
-            DrawStudentId(x,z);
-        if (item.type == ITEM_CREDIT_MAGNET) DrawCreditMagnet(x,z);
-        if (item.type == ITEM_ENERGY_DRINK) DrawEnergyDrink(x,z);
-        if (item.type == ITEM_PERFECT_EXAM) DrawPerfectExam(x,z);
-        if (item.type == ITEM_CAMPUS_PASS && passFace.id && passStrap.id) DrawCampusPass(x,z);
-        if (item.type == ITEM_SCHOLARSHIP) DrawScholarship(x,z);
+    for (int i = 0; i < frame->count; i++) {
+        GPItem item = frame->items[i];
+        if (item.type == ITEM_STUDENT_ID && !studentCard.meshCount && (!cardFront.id || !cardBack.id)) continue;
+        if (item.type == ITEM_CAMPUS_PASS && (!passFace.id || !passStrap.id)) continue;
+        GameplayFallback(item);
     }
+    rlPushMatrix();
+    rlTranslatef(0, frame->groundY, 0);
     DrawMagnetEffects();
     DrawSpeedEffects();
     DrawExamEffects();
     DrawPassEffects();
     DrawScholarshipEffects();
+    rlPopMatrix();
 }
 
 // 使用獨立的亂數序列，重開時可重現相同排列。
@@ -2090,12 +2087,12 @@ static bool ClearRoute(float x0, float x1, float from, float to,
                        const BoundingBox *boxes, int count)
 {
     if (fabsf(x1 - x0) * RUN_MAX_SPEED > (to - from) * 12.0) return false;
-    BoundingBox route = {
-        {fminf(x0, x1) - 0.5f, 0, from - 0.4f},
-        {fmaxf(x0, x1) + 0.5f, 1.9f, to + 0.4f}
-    };
+    // 密集障礙間換道時，只檢查角色真正掃過的斜線，不把兩道整段都視為佔用。
+    BoundingBox a = {{x0 - .5f, 0, -.4f}, {x0 + .5f, 1.9f, .4f}};
+    BoundingBox b = {{x1 - .5f, 0, -.4f}, {x1 + .5f, 1.9f, .4f}};
     for (int i = 0; i < count; i++) {
-        if (CheckCollisionBoxes(route, boxes[i])) return false;
+        if (boxes[i].max.z < from - .4f || boxes[i].min.z > to + .4f) continue;
+        if (GameplaySweepHit(a, from, b, to, boxes[i], NULL)) return false;
     }
     return true;
 }
@@ -2161,6 +2158,8 @@ static void GenerateItems(float distance, BoundingBox player, const BoundingBox 
         if (gameplay.nextCoinDistance < z + 1.5f) break;
         int lane = ChooseItemLane(distance, playerX, z, boxes, count);
         if (lane < 0) {
+            // 前方若必須跳躍或滑行，等玩家通過後再檢查，避免一次跳過整段預生成範圍。
+            if (z > distance + 24) break;
             gameplay.nextItemDistance += 3;
         } else {
             GameplayItem item = {gameplay.nextItemId++, DrawItemType(), lane, z};

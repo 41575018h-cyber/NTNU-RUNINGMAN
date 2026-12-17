@@ -5,5 +5,6 @@
 Model GameplayCard(void);
 Shader GameplayLoadShader(const char *vs,const char *fs);
 void GameplayFallback(GPItem item);
+void GameplayDrawLegacy(const GPFrame *frame);
 void GameplayLabels(Vector3 center,bool exam,float prize);
 #endif

@@ -1,13 +1,21 @@
 #include "bridge.h"
+#include "render/legacy.h"
 #include "player/player.h"
 #include "ui/ui.h"
+#include "rlgl.h"
 #include <math.h>
+#include <stdlib.h>
+
+#if GAMEPLAY_MAX_OBSTACLES < CAMPUS_MAX_OBSTACLES
+#error "Gameplay obstacle capacity must cover Campus"
+#endif
 
 static int width, height;
 static bool ready, automatic;
 static float pickupAge, hitAge;
 static unsigned pickupMask, previous;
 static float release[ITEM_TYPE_COUNT];
+static bool traceRun;
 
 void GPResetRun(Game *game, CampusSystem *campus, GameState state)
 {
@@ -15,6 +23,10 @@ void GPResetRun(Game *game, CampusSystem *campus, GameState state)
     InitPlayer(&game->player);
     InitCampus(campus);
     ResetGameplay(game);
+    traceRun = getenv("NTNU_RUN_TRACE") != NULL;
+    if (traceRun && state == GAME_RUNNING)
+        TraceLog(LOG_INFO, "RUN distance speed lane x obstacles through nextType nextLane nextDistance "
+                           "pickupMask activeMask passUsed shieldBlocks fatalId coins score");
     pickupAge = hitAge = -1;
     pickupMask = previous = 0;
     for(int i=0;i<ITEM_TYPE_COUNT;i++) release[i]=0;
@@ -32,6 +44,10 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
         if (!obs[i].active) continue;
         if (count == GAMEPLAY_MAX_OBSTACLES) return false;
         BoundingBox box = CampusGetObstacleBounds(&obs[i]);
+        // Player 的跳躍、滑行與拾取盒都以腳下路面為 Y = 0；Z 保持絕對里程。
+        float ground = CampusGetSurfaceHeightAt(campus, obs[i].x, obs[i].z);
+        box.min.y -= ground;
+        box.max.y -= ground;
         boxes[count++] = (GameplayObstacle){obs[i].id, box};
         through = fmaxf(through, box.max.z);
     }
@@ -39,6 +55,7 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
     BoundingBox before = PlayerBounds(player);
     UpdatePlayerInGame(game, dt);
     GameplayStep step = {before, PlayerBounds(player), dt};
+    float start = game->distance;
     GameplayRunResult r = GameplayProcessRun(game, &step, boxes, count, through);
     if (!r.processed) return false;
     CampusUpdateWorld(campus, game->distance, game->speed, (float)r.elapsed);
@@ -64,6 +81,18 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
         if((current&bit) || r.fatalHit) release[i]=0;
     }
     previous=current;
+    // 需要追查生成或碰撞時才輸出正式局的唯讀資料。
+    if (traceRun && (start == 0 || (int)start != (int)game->distance ||
+                     r.itemsCollected || r.fatalHit || r.passConsumed || r.shieldBlocks)) {
+        GameplayItem items[GAMEPLAY_MAX_ITEMS];
+        int n = GetGameplayItems(items);
+        GameplayStats stats = GetGameplayStats();
+        TraceLog(LOG_INFO, "RUN %.2f %.1f %d %.2f %d %.1f %d %d %.1f %u %u %d %d %d %d %d",
+                 game->distance, game->speed, player->lane, player->position.x, count, through,
+                 n ? (int)items[0].type : -1, n ? items[0].lane : -1, n ? items[0].distance : 0,
+                 r.itemsCollected ? pickupMask : 0, current, r.passConsumed, r.shieldBlocks,
+                 r.fatalObstacleId, stats.coins, stats.score);
+    }
     if (r.shieldBlocks) hitAge = 0;
     if (r.fatalHit) {
         TriggerPlayerHit(player);
@@ -149,27 +178,56 @@ void GPPrepare(const Game *game, float dt)
     }
 }
 
+// 把跑道相對高度還原成世界高度。場上物件各自查路面，技能跟隨玩家。
+static void placeOnCampus(GPFrame *frame, const CampusSystem *campus, float distance, float ground)
+{
+    frame->groundY = ground;
+    frame->center.y += ground;
+    for (int i = 0; i < frame->count; i++) {
+        Vector3 *p = &frame->items[i].position;
+        p->y += CampusGetSurfaceHeightAt(campus, p->x, distance - p->z);
+    }
+    for (int i = 0; i < frame->coinCount; i++) {
+        Vector3 *p = &frame->coins[i];
+        p->y += CampusGetSurfaceHeightAt(campus, p->x, distance - p->z);
+    }
+    for (int i = 0; i < frame->flightCount; i++) {
+        frame->flights[i].y += ground;
+        frame->trail[i].y += ground;
+    }
+}
+
 void GPScene(const Game *game, const CampusSystem *campus, Camera3D camera, const GPFrame *preview)
 {
+    float ground = CampusGetSurfaceHeightAt(campus, game->player.position.x, game->distance);
+    camera.position.y += ground;
+    camera.target.y += ground;
     if (ready) GPBegin(SKYBLUE);
     else ClearBackground(SKYBLUE);
     BeginMode3D(camera);
     DrawCampusWithSystem(campus, game->distance);
+    rlPushMatrix();
+    rlTranslatef(0, ground, 0);
     DrawPlayer(&game->player);
+    rlPopMatrix();
+    GPFrame frame;
+    if (!preview || !ready) {
+        GameplaySnapshot(game, &frame);
+        placeOnCampus(&frame, campus, game->distance, ground);
+        frame.pickupAge = pickupAge;
+        frame.hitAge = hitAge;
+        frame.pickupMask = pickupMask;
+        for(int i=0;i<ITEM_TYPE_COUNT;i++) frame.release[i]=release[i];
+        preview = &frame;
+    }
     if (ready) {
-        GPFrame frame;
-        if (!preview) {
-            GameplaySnapshot(game, &frame);
-            frame.pickupAge = pickupAge;
-            frame.hitAge = hitAge;
-            frame.pickupMask = pickupMask;
-            for(int i=0;i<ITEM_TYPE_COUNT;i++) frame.release[i]=release[i];
-            preview = &frame;
-        }
         GPDraw(preview, camera);
     } else {
-        DrawGameplay(game);
-        DrawStudentIdShield(game, PlayerBounds(&game->player), camera.position);
+        GameplayDrawLegacy(&frame);
+        BoundingBox box = PlayerBounds(&game->player);
+        box.min.y += ground;
+        box.max.y += ground;
+        DrawStudentIdShield(game, box, camera.position);
     }
     EndMode3D();
     if (ready) GPEnd();

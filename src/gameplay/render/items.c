@@ -42,7 +42,8 @@ static void decorate(GPItem item,float t)
 {
     Vector3 p=item.position;
     int k=item.type;
-    Vector3 foot={p.x,.09f,p.z};
+    Vector3 foot={p.x,p.y-ITEM_HEIGHT+.09f,p.z};
+    p.y+=.1f*sinf(PI*t);
     GPGlow(foot,.67f,hue[k],.32f);
     if(k==1){
         Vector3 last={p.x-.47f,p.y+.55f,p.z};
@@ -90,9 +91,7 @@ void GPDraw(const GPFrame *f,Camera3D camera)
         if(z<.2f || z>95 || fabsf(Vector3DotProduct(d,right))>extent*gp.width/gp.height+1.5f ||
            fabsf(Vector3DotProduct(d,up))>extent+1.5f) continue;
         bool far=z>18;
-        item.position.y+=.1f*sinf(PI*f->time);
-        // 跑道上減少側轉，避免薄卡短暫消失。
-        GPModel(item,far,24*sinf(PI*f->time/3));
+        GPModel(item,far,f->time);
         if(far) continue;
         if(item.type==ITEM_SCHOLARSHIP && gp.quality>=HIGH){
             for(int j=-1;j<=1;j+=2){

@@ -93,7 +93,7 @@ GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMot
 
 // 道具版串接契約（待隊長確認）：同一局只選一種更新入口。
 #define GAMEPLAY_MAX_ITEMS 16
-#define GAMEPLAY_MAX_OBSTACLES 48
+#define GAMEPLAY_MAX_OBSTACLES 80
 
 typedef enum {
     ITEM_STUDENT_ID, ITEM_CREDIT_MAGNET, ITEM_ENERGY_DRINK,

@@ -17,7 +17,7 @@ extern GPContext gp;
 bool GPModelsInit(void);
 void GPModelsFree(void);
 void GPDetail(bool high);
-void GPModel(GPItem item,bool distant,float angle);
+void GPModel(GPItem item,bool distant,float time);
 void GPCoin(Vector3 p,float radius,float degrees);
 void GPParticlesBegin(void);
 void GPParticlesEnd(void);
