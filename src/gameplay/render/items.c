@@ -1,0 +1,87 @@
+#include "internal.h"
+
+static const Color hue[]={{24,138,255,255},{247,28,65,255},{255,85,6,255},
+                          {255,189,29,255},{8,255,139,255},{255,149,5,255}};
+
+static void coins(const GPFrame *f)
+{
+    // 遠近統一使用同一金幣模型（原遠景八角平面與近景浮雕金幣外觀不同、交界處會跳變，已移除 LOD 分流）。
+    for(int j=0;j<f->coinCount && j<GP_COINS;j++){
+        Vector3 p=f->coins[j];
+        if(p.z>=3 || p.z<=-65) continue;
+        GPCoin(p,.29f,f->coinSpin);
+    }
+}
+
+static void decorate(GPItem item,float t)
+{
+    Vector3 p=item.position;
+    int k=item.type;
+    Vector3 foot={p.x,p.y-ITEM_HEIGHT+.09f,p.z};
+    p.y+=.1f*sinf(PI*t);
+    GPGlow(foot,.67f,hue[k],.32f);
+    if(k==1){
+        Vector3 last={p.x-.47f,p.y+.55f,p.z};
+        for(int i=1;i<=8;i++){
+            Vector3 next={last.x+.118f,p.y+.55f+.08f*sinf(27*t+3*i),p.z};
+            GPStreak(last,next,i<5?RED:BLUE,.022f,.4f);
+            last=next;
+        }
+    }
+    if(k==2){
+        Vector3 a={p.x+.45f,p.y+.32f,p.z};
+        for(int i=0;i<3;i++){
+            Vector3 b={a.x+(i==1?-.12f:.14f),a.y-.17f,p.z};
+            GPStreak(a,b,GOLD,.032f,.42f);
+            a=b;
+        }
+    }
+    if(k==5) GPStreak(foot,(Vector3){p.x,p.y+.8f,p.z-.38f},GOLD,.26f,.08f);
+    int n=gp.quality==MEDIUM?2:gp.quality==HIGH?6:10;
+    for(int j=0;j<n;j++){
+        float a=t+j*2.4f;
+        Vector3 point={p.x+.79f*cosf(a),p.y+.61f*sinf(a*3),p.z+.66f*sinf(a)};
+        GPSpark(point,hue[k],.095f+.035f*sinf(3*a));
+    }
+}
+
+void GPDraw(const GPFrame *f,Camera3D camera)
+{
+    if(!gp.drawing || !f) return;
+    if(gp.quality>=HIGH){
+        EndShaderMode();
+        GPVector(gp.surface,"eye",camera.position);
+    }
+    Vector3 forward=Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+    Vector3 right=Vector3Normalize(Vector3CrossProduct(forward,camera.up));
+    Vector3 up=Vector3CrossProduct(right,forward);
+    float tangent=tanf(camera.fovy*DEG2RAD*.5f);
+    GPItem nearItems[GP_ITEMS];
+    int used=0;
+    for(int i=0;i<f->count && i<GP_ITEMS;i++){
+        GPItem item=f->items[i];
+        if((unsigned)item.type>=ITEM_TYPE_COUNT) continue;
+        Vector3 d=Vector3Subtract(item.position,camera.position);
+        float z=Vector3DotProduct(d,forward),extent=z*tangent;
+        if(z<.2f || z>95 || fabsf(Vector3DotProduct(d,right))>extent*gp.width/gp.height+1.5f ||
+           fabsf(Vector3DotProduct(d,up))>extent+1.5f) continue;
+        bool far=z>18;
+        GPModel(item,far,f->time);
+        if(far) continue;
+        if(item.type==ITEM_SCHOLARSHIP && gp.quality>=HIGH){
+            for(int j=-1;j<=1;j+=2){
+                Vector3 coin=Vector3Add(item.position,(Vector3){j*.75f,.3f*sinf(f->time*3+j),0});
+                GPCoin(coin,.13f,f->time*125);
+            }
+        }
+        nearItems[used++]=item;
+    }
+    coins(f);
+    if(used && gp.quality!=LOW){
+        GPParticlesBegin();
+        for(int i=0;i<used;i++) decorate(nearItems[i],f->time);
+        GPParticlesEnd();
+    }
+    GPSkills(f,camera);
+    if(gp.quality>=HIGH) BeginShaderMode(gp.linear);
+}
