@@ -25,7 +25,7 @@ for %%e in (glb vs fs) do copy /y "assets\gameplay\models\*.%%e" "%out%\assets\g
 copy /y "assets\gameplay\powerups\*.png" "%out%\assets\gameplay\powerups\" >nul || exit /b 1
 pushd "%out%" || exit /b 1
 gcc -std=c99 -O2 -Wall -Wextra -Wpedantic -isystem src ^
- %i%\integration.c %i%\meter.c %g%\bridge.c %g%\gameplay.c ^
+ %i%\integration.c %i%\meter.c %i%\vfx.c %g%\bridge.c %g%\gameplay.c ^
  src\campus\campus.c src\player\player.c src\ui\ui.c ^
  %r%\renderer.c %r%\models.c %r%\items.c %r%\skills.c %r%\pipeline.c %r%\particles.c ^
  -lraylib -lopengl32 -lgdi32 -lwinmm -lpsapi -lm -o integration.exe

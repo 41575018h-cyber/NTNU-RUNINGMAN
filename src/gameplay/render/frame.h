@@ -12,6 +12,9 @@ typedef struct {
     Vector3 center;
     float time, coinSpin, flash, prize, pickupAge, hitAge;
     bool active[ITEM_TYPE_COUNT];
+    unsigned pickupMask;
+    float release[ITEM_TYPE_COUNT]; // 只供繪圖，1 到 0 的收尾強度
+    Vector3 trail[GP_COINS];
 } GPFrame;
 void GameplaySnapshot(const Game *game,GPFrame *out);
 #endif
