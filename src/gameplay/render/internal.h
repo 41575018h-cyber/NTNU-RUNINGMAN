@@ -24,6 +24,7 @@ void GPParticlesEnd(void);
 void GPGlow(Vector3 p,float radius,Color color,float power);
 void GPSpark(Vector3 p,Color color,float size);
 void GPStreak(Vector3 a,Vector3 b,Color color,float width,float power);
+void GPRibbon(Vector3 a,Vector3 b,Color color,float start,float end,float power);
 void GPSkills(const GPFrame *f,Camera3D camera);
 bool GPPostInit(Quality q);
 void GPPostFree(void);

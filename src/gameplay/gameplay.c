@@ -1849,7 +1849,9 @@ void GameplaySnapshot(const Game *game,GPFrame *out)
     }
     for(int i=0;i<gameplay.flightCount;i++){
         CoinFlight f=gameplay.flights[i];
-        out->flights[out->flightCount++]=FlightPoint(f.origin,(float)(f.age/COIN_FLIGHT_SECONDS));
+        float t=(float)(f.age/COIN_FLIGHT_SECONDS);
+        out->trail[out->flightCount]=FlightPoint(f.origin,fmaxf(0,t-.29f));
+        out->flights[out->flightCount++]=FlightPoint(f.origin,t);
     }
 }
 

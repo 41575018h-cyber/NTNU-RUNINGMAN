@@ -6,6 +6,8 @@
 static int width, height;
 static bool ready, automatic;
 static float pickupAge, hitAge;
+static unsigned pickupMask, previous;
+static float release[ITEM_TYPE_COUNT];
 
 void GPResetRun(Game *game, CampusSystem *campus, GameState state)
 {
@@ -14,6 +16,8 @@ void GPResetRun(Game *game, CampusSystem *campus, GameState state)
     InitCampus(campus);
     ResetGameplay(game);
     pickupAge = hitAge = -1;
+    pickupMask = previous = 0;
+    for(int i=0;i<ITEM_TYPE_COUNT;i++) release[i]=0;
     SetUIItemTime(0, 0);
 }
 
@@ -44,8 +48,22 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
     if (hitAge >= 0) hitAge += (float)r.elapsed;
     if (r.itemsCollected) {
         pickupAge = 0;
+        pickupMask = 0;
+        for(int i=0;i<r.itemsCollected;i++) pickupMask |= 1u<<r.pickups[i];
         NotifyUI(UI_PICKUP);
     }
+    // 只讀取核心狀態的下降沿。暫停、選單與死亡不推進演出。
+    GPFrame now;
+    GameplaySnapshot(game,&now);
+    unsigned current=0;
+    for(int i=0;i<ITEM_TYPE_COUNT;i++){
+        unsigned bit=1u<<i;
+        if(now.active[i] || (i==ITEM_SCHOLARSHIP && now.prize>0)) current |= bit;
+        release[i]=fmaxf(0,release[i]-(float)r.elapsed/.42f);
+        if((previous&bit) && !(current&bit)) release[i]=1;
+        if((current&bit) || r.fatalHit) release[i]=0;
+    }
+    previous=current;
     if (r.shieldBlocks) hitAge = 0;
     if (r.fatalHit) {
         TriggerPlayerHit(player);
@@ -144,6 +162,8 @@ void GPScene(const Game *game, const CampusSystem *campus, Camera3D camera, cons
             GameplaySnapshot(game, &frame);
             frame.pickupAge = pickupAge;
             frame.hitAge = hitAge;
+            frame.pickupMask = pickupMask;
+            for(int i=0;i<ITEM_TYPE_COUNT;i++) frame.release[i]=release[i];
             preview = &frame;
         }
         GPDraw(preview, camera);

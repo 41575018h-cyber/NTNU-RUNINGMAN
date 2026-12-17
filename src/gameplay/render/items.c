@@ -65,7 +65,7 @@ static void decorate(GPItem item,float t)
     for(int j=0;j<n;j++){
         float a=t+j*2.4f;
         Vector3 point={p.x+.79f*cosf(a),p.y+.61f*sinf(a*3),p.z+.66f*sinf(a)};
-        GPSpark(point,hue[k],.047f);
+        GPSpark(point,hue[k],.095f+.035f*sinf(3*a));
     }
 }
 

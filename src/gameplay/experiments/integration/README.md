@@ -1,5 +1,17 @@
 # 校園整合測試與低階筆電量測
 
+## 校園 VFX 驗收
+
+```powershell
+.\src\gameplay\experiments\integration\run.bat live 720
+.\src\gameplay\experiments\integration\run.bat tour 720 2
+.\src\gameplay\experiments\integration\run.bat vfx 720 2
+```
+
+`live` 手動遊玩。`tour` 以每秒 60 步自動換道，約 44 秒看完六次拾取、護盾抵擋及收尾；不要同時按方向鍵或暫停，Esc 可退出。`vfx` 以同一路線在隱藏視窗取樣，於印出的測試目錄 `vfx/` 產生完整 PNG、640×360 連續畫面、`route.csv` 和 `timing.csv`。兩個重播模式使用第三參數 `0` Low、`1` Medium、`2` High（預設）、`3` Ultra；要求的檔位不可用時不以較低畫質冒充。免編譯包解壓後改用 `.\integration.exe tour 720 2`。重播針對指定校園快照與種子，沒有寫入道具、技能、障礙或分數。
+
+[六道具前後圖、動畫與實測](../../../../assets/gameplay/experiments/vfx/REPORT.md)
+
 ## 組員：使用免編譯包
 
 解壓整個 `GameplayTest.zip` 到可寫入的目錄，開啟該資料夾的 PowerShell。Windows x64、UCRT、OpenGL 3.3；不用 Git、GCC 或 Blender。雙擊 `integration.exe` 可以玩。效能測試使用隱藏視窗，請等待程式返回。

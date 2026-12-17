@@ -2,6 +2,7 @@
 #include "ui/ui.h"
 #include "rlgl.h"
 #include "meter.h"
+#include "vfx.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,8 +273,10 @@ int main(int argc,char **argv)
     const char *mode=argc>1 ? argv[1] : "live";
     bool full=argc>2 && !strcmp(argv[2],"1080");
     if ((argc>2 && !full && strcmp(argv[2],"720")) ||
-        (strcmp(mode,"live") && strcmp(mode,"pictures") && strcmp(mode,"quick") && strcmp(mode,"soak"))) {
-        puts("integration [live|pictures|quick|soak] [720|1080]");
+        (strcmp(mode,"live") && strcmp(mode,"pictures") && strcmp(mode,"quick") && strcmp(mode,"soak") &&
+         strcmp(mode,"vfx") && strcmp(mode,"tour")) ||
+        (argc>3 && (strlen(argv[3])!=1 || argv[3][0]<'0' || argv[3][0]>'3'))) {
+        puts("integration [live|pictures|quick|soak|vfx|tour] [720|1080] [0..3]");
         return 2;
     }
     report=fopen("report.txt","w");
@@ -290,7 +293,7 @@ int main(int argc,char **argv)
     height=full?1080:720;
     fprintf(report,"GPU -1 = timer unavailable\n");
     if (!strcmp(mode,"live") || !strcmp(mode,"pictures")) SetConfigFlags(FLAG_WINDOW_RESIZABLE);
-    else SetConfigFlags(FLAG_WINDOW_HIDDEN);
+    else if (strcmp(mode,"tour")) SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(width,height,"NTNU Gameplay integration");
     if (!IsWindowReady()) { event("failed","window"); return 1; }
     Hardware(report,events);
@@ -300,6 +303,11 @@ int main(int argc,char **argv)
     event("init",GPOpenScene(LOW) ? "Low" : "Legacy");
     bool ok;
     if (!strcmp(mode,"live")) { automatic(); ok=live(); }
+    else if (!strcmp(mode,"vfx") || !strcmp(mode,"tour")) {
+        Quality q=argc>3 ? (Quality)atoi(argv[3]) : HIGH;
+        selectQuality(q);
+        ok=GPQuality()==q && VfxRun(&game,&campus,camera,!strcmp(mode,"tour"));
+    }
     else if (!strcmp(mode,"pictures")) ok=pictures();
     else ok=benchmark(!strcmp(mode,"soak"));
     TimerFree();
