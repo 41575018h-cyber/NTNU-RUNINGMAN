@@ -983,6 +983,19 @@ bool PlayerAbsorbsHit(Player *player)
     return AbsorbHitInternal();
 }
 
+void PlayerNotifyShieldBlock(Player *player)
+{
+    if (player == NULL) {
+        return;
+    }
+    // 保護已由 gameplay 消耗：學生證呈現彈開回穩，否則視為通行證呈現受震後仰（不再次消耗）。
+    if (IsPlayerInvincible(player)) {
+        bumpTimeLeft = 0.30f;
+    } else {
+        recoilTimeLeft = 0.40f;
+    }
+}
+
 void PlayerTriggerStumbleDanger(Player *player)
 {
     if (player == NULL) {

@@ -138,7 +138,7 @@ static void reward(const GPFrame *f,float t)
         float x=side*(.56f+.72f*fabsf(sinf(a)))*fminf(1,.35f+4*u);
         float y=4*u*(1-u)*(1.05f+.56f*cosf(a))-1.48f*u;
         Vector3 p=offset(f->center,x,y,.36f+.48f*sinf(t+a));
-        if(p.y>.06f) GPCoin(p,size,720*u+35*j);
+        if(p.y>f->groundY+.06f) GPCoin(p,size,720*u+35*j);
     }
 }
 
@@ -190,7 +190,7 @@ void GPSkills(const GPFrame *f,Camera3D camera)
     bool visible=f->flash>0 || f->prize>0 || f->flightCount>0;
     for(int i=0;i<ITEM_TYPE_COUNT;i++) visible |= f->active[i] || f->release[i]>0;
     if(!visible) return;
-    Vector3 c=f->center,foot={c.x,.13f,c.z};
+    Vector3 c=f->center,foot={c.x,f->groundY+.13f,c.z};
     float t=f->time*PI/3;
     GameplayLabels(offset(c,0,-.45f+.11f*sinf(3*t),0),f->active[ITEM_PERFECT_EXAM],f->prize);
     for(int i=0;i<f->flightCount && i<GP_COINS;i++) GPCoin(f->flights[i],.135f,f->time*170);

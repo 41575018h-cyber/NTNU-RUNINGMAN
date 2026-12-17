@@ -160,6 +160,8 @@ bool WasPlayerScholarshipTriggered(const Player *player);
 // 嘗試以保護（學生證優先，其次通行證）抵擋一次碰撞：抵擋成功回傳 true（通行證消耗並碎裂）。
 // gameplay 可二擇一：呼叫本函式（成功則不要再呼叫 TriggerPlayerHit），或只呼叫 TriggerPlayerHit（內部同樣抵擋）。
 bool PlayerAbsorbsHit(Player *player);
+// 通知護盾已抵擋一次撞擊（gameplay 已消耗保護）：僅呈現彈開回穩（學生證）或受震後仰（通行證），不再次消耗。
+void PlayerNotifyShieldBlock(Player *player);
 
 // ---- 追逐女生（比照地鐵跑酷保安追逐機制；外型：白短袖＋黑長裙＋包子頭髮簪，
 // 左手提塑膠袋、右手提貓籠，約 3000 圖元與學生同數；型別與函式名維持 ProfessorChaser 相容）----
