@@ -130,14 +130,14 @@ static const char *GetLandmarkSignName(CampusLandmarkType landmark) {
         case CAMPUS_LANDMARK_GATE: return "公館校區大門";
         case CAMPUS_LANDMARK_ADMIN_HALL: return "行政大樓";
         case CAMPUS_LANDMARK_AUDITORIUM: return "中正堂";
-        case CAMPUS_LANDMARK_PU_BUILDING: return "學二舍";
+        case CAMPUS_LANDMARK_PU_BUILDING: return "學一舍";
         case CAMPUS_LANDMARK_WENHUI_HALL: return "禮堂";
         case CAMPUS_LANDMARK_SUNLIGHT_AVENUE: return "椰林大道";
         case CAMPUS_LANDMARK_TRACK_FIELD: return "操場";
         case CAMPUS_LANDMARK_MAIN_LIBRARY: return "圖書館";
         case CAMPUS_LANDMARK_SILVER_HALL: return "美術館";
         case CAMPUS_LANDMARK_CLASSROOM_COMPLEX: return "理學院大樓";
-        case CAMPUS_LANDMARK_HIGH_RISE: return "學一舍";
+        case CAMPUS_LANDMARK_HIGH_RISE: return "學二舍";
         case CAMPUS_LANDMARK_ROUND_GABLE_HALL: return "羅馬廣場";
         case CAMPUS_LANDMARK_TENNIS_COURT: return "操場";
         default: return "";
@@ -326,6 +326,14 @@ static Texture2D CreateHallPlaqueTexture(Font font, int width, int height) {
     );
 }
 
+// 中正堂使用門楣牌匾，校門口與羅馬廣場不立中文名牌
+static bool LandmarkUsesNameSign(CampusLandmarkType landmark) {
+    if (landmark == CAMPUS_LANDMARK_AUDITORIUM) return false;
+    if (landmark == CAMPUS_LANDMARK_GATE) return false;
+    if (landmark == CAMPUS_LANDMARK_ROUND_GABLE_HALL) return false;
+    return true;
+}
+
 static Texture2D CreateBuildingNameSignTexture(Font font, const char *name) {
     // 深綠底、金色框線與米白字的校園建築名牌，和路邊藍紅 NTNU 告示牌區分
     return CreateCampusTextTexture(
@@ -382,9 +390,9 @@ static void EnsureCampusSignTextures(void) {
     );
     gTexAuditoriumSign = CreateHallPlaqueTexture(signFont, 640, 110);
 
-    // 每棟地標建築專屬的中文名牌；中正堂直接使用門楣牌匾，不另外立牌
+    // 每棟需要名牌的地標建築專屬中文名牌
     for (int lm = 0; lm < CAMPUS_LANDMARK_COUNT; lm++) {
-        if (lm == CAMPUS_LANDMARK_AUDITORIUM) {
+        if (!LandmarkUsesNameSign((CampusLandmarkType)lm)) {
             gTexBuildingNameSigns[lm] = (Texture2D){ 0 };
             continue;
         }
@@ -1808,16 +1816,15 @@ static void DrawRoadsideNtnuSigns(float distance) {
 }
 
 // 在各地標建築前方人行道立一座深綠底金框的中文名稱告示牌；
-// 中正堂已在門楣上使用牌匾，因此不另外立牌。
+// 中正堂、校門口與羅馬廣場不另外立牌。
 static void DrawLandmarkNameSign(CampusLandmarkType landmark, float zFront) {
-    if (landmark == CAMPUS_LANDMARK_AUDITORIUM) return;
+    if (!LandmarkUsesNameSign(landmark)) return;
     Texture2D tex = gTexBuildingNameSigns[landmark];
     if (tex.id == 0) return;
 
     float side = 1.0f;
     float z = zFront - 10.0f;
     switch (landmark) {
-        case CAMPUS_LANDMARK_GATE:            side =  1.0f; z = zFront - 8.2f; break;
         case CAMPUS_LANDMARK_ADMIN_HALL:      side = -1.0f; z = zFront - 4.8f; break;
         case CAMPUS_LANDMARK_PU_BUILDING:     side = -1.0f; z = zFront - 7.6f; break;
         case CAMPUS_LANDMARK_WENHUI_HALL:     side =  1.0f; z = zFront - 9.2f; break;
@@ -1827,7 +1834,6 @@ static void DrawLandmarkNameSign(CampusLandmarkType landmark, float zFront) {
         case CAMPUS_LANDMARK_SILVER_HALL:     side = -1.0f; z = zFront - 12.0f; break;
         case CAMPUS_LANDMARK_CLASSROOM_COMPLEX: side = 1.0f; z = zFront - 9.8f; break;
         case CAMPUS_LANDMARK_HIGH_RISE:       side =  1.0f; z = zFront - 13.8f; break;
-        case CAMPUS_LANDMARK_ROUND_GABLE_HALL: side = -1.0f; z = zFront - 9.4f; break;
         case CAMPUS_LANDMARK_TENNIS_COURT:    side = -1.0f; z = zFront - 14.0f; break;
         default: break;
     }
