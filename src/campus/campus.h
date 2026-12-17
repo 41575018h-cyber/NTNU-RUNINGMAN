@@ -83,8 +83,11 @@ typedef struct CampusSystem {
     float recycleBehindDistance;
     float viewAheadDistance;
     unsigned int rngState;
+    unsigned int visualSeed;  // 每局用來變化路邊街屋、樹木與花圃的視覺種子
     int nextObstacleId;
     int obstacleCount;
+    int landmarkOrder[CAMPUS_LANDMARK_COUNT];  // 每局打亂後的地標順序，13 種地標仍全部輪替
+    int zoneOrder[4];                          // 每局打亂後的場景分區順序
     CampusStyle style;
     CampusMapChunk chunks[CAMPUS_MAX_CHUNKS];
     CampusObstacle obstacles[CAMPUS_MAX_OBSTACLES];
