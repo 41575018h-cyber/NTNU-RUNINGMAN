@@ -1,5 +1,7 @@
 #include "ui.h"
+#include "rlgl.h"
 #include <math.h>
+#include <stddef.h>
 
 static const Color ink = {21, 44, 82, 255};
 static const Color red = {207, 33, 63, 255};
@@ -27,15 +29,39 @@ static Page page;
 static UIStats stats;
 static UIVolume volume = {70, 80, false};
 static Font chinese;
-static Texture2D backdrop;
-static int backdropIndex;
+enum { GROUPS = 8 };
+static const float period = 10.0f, fadeTime = 1.5f, manualFade = 0.45f;
+typedef struct {
+    Texture2D left, right;
+} CampusPair;
+typedef struct {
+    float weight, zoom;
+} ViewLayer;
+typedef struct {
+    ViewLayer layers[GROUPS];
+} GalleryFrame;
+typedef struct {
+    CampusPair pairs[GROUPS];
+    Shader blend;
+    int rightLocation, viewLocation;
+    int current;
+    double elapsed;
+    bool manual;
+    GalleryFrame outgoing;
+} Gallery;
+static Gallery gallery = {.current = -1};
 static ButtonId pressed;
 static float hover[BUTTON_COUNT];
 static float push[BUTTON_COUNT];
 static GameState previous;
 static UIAction pending;
-static float countdown, goTime, transition, resultTime;
+static float countdown, goTime, transition;
 static float pulse[2], recordTime, itemFraction;
+static int bestBeforeRun;
+static UIStats finalStats;
+static float resultTime;
+static RenderTexture2D resultPanel;
+enum { PANEL_WIDTH = 480, PANEL_HEIGHT = 576 };
 
 // 原創合成音：首頁用木琴分解和弦，跑酷改用切分旋律與低鼓。
 enum { RATE = 24000 };
@@ -222,7 +248,7 @@ static const char *zh[] = {
     "右上角按鈕或 P 鍵可暫停", "M 靜音 / Esc 離開遊戲", "靜音", "解除靜音",
     "製作團隊", "隊長｜介面、音樂與音效", "角色組｜跑者與動作動畫",
     "校園組｜師大地景與跑道", "玩法組｜計分、碰撞與道具", "字型：粉圓",
-    "重載配樂 F5", "首頁", "跑酷", "內建", "專屬", "共用"
+    "重載配樂 F5", "首頁", "跑酷", "內建", "專屬", "共用", "師大校園風景"
 };
 static const char *en[] = {
     "CAMPUS DASH", "START RUN", "HOW TO PLAY", "BEST SCORE", "SETTINGS", "EXIT",
@@ -233,14 +259,14 @@ static const char *en[] = {
     "Click pause or press P to pause.", "M to mute / Esc to exit", "MUTE", "UNMUTE",
     "CREDITS", "Lead / UI, music and sound", "Player / Runner and animation",
     "Campus / NTNU scenery and track", "Gameplay / Score, collisions and items", "Font: jf open huninn",
-    "RELOAD F5", "Menu", "Run", "Built-in", "Custom", "Shared"
+    "RELOAD F5", "Menu", "Run", "Built-in", "Custom", "Shared", "NTNU Campus"
 };
 typedef enum {
     TITLE, PLAY, GUIDE, BEST, OPTIONS, EXIT_GAME, RETURN_PAGE, PAUSED,
     CONTINUE_RUN, RESET_RUN, MENU, AGAIN, OVER, SCORE, COINS, ITEM,
     MUSIC, EFFECTS, NEW_BEST, GOAL, MOVES, PAUSE_HINT, EXIT_HINT, SILENCE, UNMUTE,
     TEAM, LEAD_ROLE, PLAYER_ROLE, CAMPUS_ROLE, GAMEPLAY_ROLE, TYPEFACE,
-    RELOAD_LABEL, MENU_LABEL, RUN_LABEL, BUILTIN, CUSTOM, SHARED, CAPTION_COUNT
+    RELOAD_LABEL, MENU_LABEL, RUN_LABEL, BUILTIN, CUSTOM, SHARED, SCENERY, CAPTION_COUNT
 } Caption;
 
 static const char *Text(Caption id)
@@ -248,30 +274,63 @@ static const char *Text(Caption id)
     return chinese.texture.id ? zh[id] : en[id];
 }
 
-// 切換時重新讀檔，兩張都不可用時改畫原本的校園插畫。
-static void LoadBackdrop(int first)
+static bool HasScenery(int index)
 {
-    static const char *paths[] = {
-        "assets/ui/backgrounds/campus_01.png",
-        "assets/ui/backgrounds/campus_02.png"
-    };
-    if (backdrop.id) UnloadTexture(backdrop);
-    backdrop = (Texture2D){0};
-    for (int i = 0; i < 2; i++) {
-        backdropIndex = (first + i) % 2;
-        if (!FileExists(paths[backdropIndex])) continue;
-        backdrop = LoadTexture(paths[backdropIndex]);
-        if (IsTextureValid(backdrop)) {
-            SetTextureFilter(backdrop, TEXTURE_FILTER_BILINEAR);
-            return;
-        }
+    CampusPair pair = gallery.pairs[index];
+    return pair.left.id || pair.right.id;
+}
+
+static int NextGroup(int index)
+{
+    for (int i = 0; i < GROUPS; i++) {
+        index = (index + 1) % GROUPS;
+        if (HasScenery(index)) return index;
     }
+    return -1;
+}
+
+static Texture2D LoadScenery(int number)
+{
+    const char *path = TextFormat("assets/ui/backgrounds/campus_%02d.png", number);
+    if (!FileExists(path)) return (Texture2D){0};
+    Texture2D image = LoadTexture(path);
+    if (!IsTextureValid(image)) {
+        if (image.id) UnloadTexture(image);
+        return (Texture2D){0};
+    }
+    SetTextureFilter(image, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(image, TEXTURE_WRAP_CLAMP);
+    return image;
+}
+
+static void LoadGallery(void)
+{
+    int loaded = 0;
+    for (int i = 0; i < GROUPS; i++) {
+        CampusPair *pair = &gallery.pairs[i];
+        pair->left = LoadScenery(2 * i + 1);
+        pair->right = LoadScenery(2 * i + 2);
+        loaded += (pair->left.id != 0) + (pair->right.id != 0);
+    }
+    TraceLog(LOG_INFO, "UI: Loaded %d/%d campus images", loaded, GROUPS * 2);
+    gallery.current = NextGroup(-1);
+    if (!loaded) return;
+    gallery.blend = LoadShader(NULL, "assets/ui/campus_blend.fs");
+    gallery.rightLocation = GetShaderLocation(gallery.blend, "rightImage");
+    gallery.viewLocation = GetShaderLocation(gallery.blend, "view");
 }
 
 void UnloadUI(void)
 {
-    if (backdrop.id) UnloadTexture(backdrop);
-    backdrop = (Texture2D){0};
+    if (resultPanel.id) UnloadRenderTexture(resultPanel);
+    resultPanel = (RenderTexture2D){0};
+    for (int i = 0; i < GROUPS; i++) {
+        CampusPair pair = gallery.pairs[i];
+        if (pair.left.id) UnloadTexture(pair.left);
+        if (pair.right.id) UnloadTexture(pair.right);
+    }
+    if (gallery.blend.id) UnloadShader(gallery.blend);
+    gallery = (Gallery){.current = -1};
     StopTrack();
     FreeSongs();
     for (int i = 0; i < 2; i++) {
@@ -292,7 +351,7 @@ void UnloadUI(void)
 void InitUI(void)
 {
     UnloadUI();
-    LoadBackdrop(0);
+    LoadGallery();
     if (!IsAudioDeviceReady()) {
         InitAudioDevice();
         ownDevice = IsAudioDeviceReady();
@@ -314,6 +373,8 @@ void InitUI(void)
     page = ROOT;
     pressed = NONE;
     stats = (UIStats){0};
+    finalStats = (UIStats){0};
+    bestBeforeRun = -1;
     for (int i = 0; i < BUTTON_COUNT; i++) hover[i] = push[i] = 0;
 
     const char *path = "assets/ui/TraditionalChinese.ttf";
@@ -352,15 +413,18 @@ void InitUI(void)
 
 void SetUIStats(UIStats value)
 {
+    // 倒數與結算期間，玩法可能仍在傳送上一局的快照。
+    if (pending != UI_NONE || previous == GAME_OVER) return;
+    if (previous == GAME_MENU || bestBeforeRun < 0 || (value.score == 0 && !value.newRecord))
+        bestBeforeRun = value.best;
+    // 玩法可能已把 best 更新為本局分數，須用開局時的紀錄排除平手。
+    value.newRecord = value.newRecord && value.score > bestBeforeRun;
     if (value.score > stats.score && pulse[0] <= 0) pulse[0] = 0.32f;
     if (value.coins > stats.coins) {
         pulse[1] = 0.32f;
         PlayCue(COIN);
     }
-    if (value.newRecord && !stats.newRecord) {
-        recordTime = 2;
-        PlayCue(FANFARE);
-    }
+    if (value.newRecord && !stats.newRecord) recordTime = 2;
     stats = value;
 }
 
@@ -387,6 +451,154 @@ static void Label(const char *s, float x, float y, float size, float width, Colo
     float scale = dim.x > width ? width / dim.x : 1;
     Vector2 origin = {x - dim.x * scale / 2, y - dim.y * scale / 2};
     DrawTextEx(font, s, origin, size * scale, spacing * scale, color);
+}
+
+static float Smooth(float t)
+{
+    t = fmaxf(0, fminf(1, t));
+    return t * t * (3 - 2 * t);
+}
+
+static float ResultFade(void)
+{
+    return Smooth(resultTime / 0.34f);
+}
+
+// 面板以畫面中心縮放，按鈕的滑鼠座標也套用相同變換。
+static Camera2D MenuCamera(Camera2D camera, GameState state)
+{
+    if (state == GAME_OVER) {
+        camera.offset.y += 360 * camera.zoom;
+        camera.target.y = 360;
+        camera.zoom *= 0.94f + 0.06f * ResultFade();
+    } else if (state != GAME_RUNNING) {
+        camera.offset.y += 32 * transition * transition * camera.zoom;
+    }
+    return camera;
+}
+
+static Vector2 DotPosition(int index, Vector2 edge)
+{
+    // 窄視窗向右讓出景點文字的空間，座標與滑鼠判定共用。
+    float center = fmaxf(0, edge.x + 340);
+    return (Vector2){center + (index - (GROUPS - 1) / 2.0f) * 26, 720 - edge.y - 28};
+}
+
+static float AutoFade(void)
+{
+    return Smooth(((float)gallery.elapsed - (period - fadeTime)) / fadeTime);
+}
+
+// 只記錄各組的比重與縮放，連續切換也能從當前混合畫面接續，不必擷取螢幕。
+static GalleryFrame CurrentFrame(void)
+{
+    GalleryFrame frame = {0};
+    float zoom = 1 + 0.03f * Smooth((float)gallery.elapsed / period);
+    if (gallery.manual) frame = gallery.outgoing;
+    else frame.layers[gallery.current] = (ViewLayer){1, zoom};
+
+    float mix = gallery.manual ? Smooth((float)gallery.elapsed / manualFade) : AutoFade();
+    if (mix == 0) return frame;
+    for (int i = 0; i < GROUPS; i++) frame.layers[i].weight *= 1 - mix;
+    int target = gallery.manual ? gallery.current : NextGroup(gallery.current);
+    ViewLayer *incoming = &frame.layers[target];
+    // 點回尚未淡出的組別時，同時平滑還原取景比例。
+    float targetZoom = gallery.manual ? zoom : 1;
+    incoming->weight += mix;
+    incoming->zoom += (targetZoom - incoming->zoom) * (mix / incoming->weight);
+    return frame;
+}
+
+static void UpdateGallery(float dt, Camera2D camera, Vector2 edge)
+{
+    int target = IsKeyPressed(KEY_F6) ? NextGroup(gallery.current) : -1;
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+        Vector2 mouse = GetScreenToWorld2D(GetMousePosition(), camera);
+        for (int i = 0; i < GROUPS; i++) {
+            if (HasScenery(i) && CheckCollisionPointCircle(mouse, DotPosition(i, edge), 13))
+                target = i;
+        }
+    }
+    if (target >= 0) {
+        gallery.outgoing = CurrentFrame();
+        gallery.manual = true;
+        gallery.current = target;
+        gallery.elapsed = 0;
+        return;
+    }
+    gallery.elapsed += dt;
+    if (gallery.elapsed >= manualFade) gallery.manual = false;
+    while (gallery.elapsed >= period) {
+        gallery.elapsed -= period;
+        gallery.current = NextGroup(gallery.current);
+    }
+}
+
+static void DrawPair(int index, Rectangle screen, float zoom, float opacity)
+{
+    // 各圖建築的水平位置（0 為最左、1 為最右）。
+    static const Vector2 focus[GROUPS] = {
+        {0.19f, 0.51f}, {0.50f, 0.41f}, {0.50f, 0.48f}, {0.48f, 0.60f},
+        {0.49f, 0.52f}, {0.50f, 0.46f}, {0.47f, 0.39f}, {0.47f, 0.50f}
+    };
+    CampusPair pair = gallery.pairs[index];
+    Texture2D image = pair.left.id ? pair.left : pair.right;
+    Rectangle source = {0, 0, image.width, image.height};
+    Color tint = Fade(WHITE, opacity);
+    if (pair.left.id && pair.right.id && gallery.rightLocation >= 0 && gallery.viewLocation >= 0) {
+        Vector4 view = {screen.width / screen.height, zoom, focus[index].x, focus[index].y};
+        BeginShaderMode(gallery.blend);
+        SetShaderValue(gallery.blend, gallery.viewLocation, &view, SHADER_UNIFORM_VEC4);
+        SetShaderValueTexture(gallery.blend, gallery.rightLocation, pair.right);
+        DrawTexturePro(image, source, screen, (Vector2){0}, 0, tint);
+        EndShaderMode();
+    } else {
+        // 缺一張圖片或無法使用著色器時，單張等比例填滿。
+        float scale = zoom * fmaxf(screen.width / image.width, screen.height / image.height);
+        source.width = screen.width / scale;
+        source.height = screen.height / scale;
+        source.x = (image.width - source.width) / 2;
+        source.y = (image.height - source.height) / 2;
+        DrawTexturePro(image, source, screen, (Vector2){0}, 0, tint);
+    }
+}
+
+static void DrawGallery(Camera2D camera, Vector2 edge)
+{
+    GalleryFrame frame = CurrentFrame();
+    Rectangle screen = {0, 0, GetScreenWidth(), GetScreenHeight()};
+    int index = gallery.current;
+    float total = 0;
+    for (int i = 0; i < GROUPS; i++) {
+        ViewLayer layer = frame.layers[i];
+        if (layer.weight <= 0) continue;
+        if (layer.weight > frame.layers[index].weight) index = i;
+        // 底圖不透明，其餘依累計比重疊上，避免淡化時透出底色。
+        total += layer.weight;
+        DrawPair(i, screen, layer.zoom, layer.weight / total);
+    }
+
+    if (page != ROOT) return;
+    BeginMode2D(camera);
+    Vector2 start = DotPosition(0, edge);
+    DrawRectangleRounded((Rectangle){start.x - 16, start.y - 15, 26 * (GROUPS - 1) + 32, 30},
+                         1, 10, Fade(ink, 0.60f));
+    for (int i = 0; i < GROUPS; i++) {
+        bool active = i == gallery.current;
+        Color color = active ? gold : Fade(WHITE, HasScenery(i) ? 0.62f : 0.16f);
+        DrawCircleV(DotPosition(i, edge), active ? 6 : 4, color);
+    }
+
+    CampusPair pair = gallery.pairs[index];
+    int number = 2 * index + 1;
+    const char *name = pair.left.id && pair.right.id ?
+        TextFormat("%s %02d + %02d", Text(SCENERY), number, number + 1) :
+        TextFormat("%s %02d", Text(SCENERY), number + !pair.left.id);
+    float alpha = fmaxf(0, 2 * frame.layers[index].weight - 1);
+    DrawRectangleRounded((Rectangle){edge.x + 14, start.y - 16, 206, 32},
+                         1, 10, Fade(ink, 0.68f * alpha));
+    Label(name, edge.x + 117, start.y, 18, 184, Fade(WHITE, alpha));
+    EndMode2D();
 }
 
 static void Card(Rectangle r, Color fill)
@@ -475,6 +687,17 @@ static int Buttons(GameState state, float right, float top, Button *buttons)
     return n;
 }
 
+static void ResetResults(void)
+{
+    resultTime = recordTime = 0;
+    finalStats = (UIStats){0};
+    stats = (UIStats){.best = stats.best};
+    bestBeforeRun = stats.best;
+    hover[RESTART] = push[RESTART] = hover[HOME] = push[HOME] = 0;
+    if (IsSoundValid(sounds[FINISH])) StopSound(sounds[FINISH]);
+    if (IsSoundValid(sounds[FANFARE])) StopSound(sounds[FANFARE]);
+}
+
 static UIAction Activate(ButtonId id)
 {
     if (id == NONE) return UI_NONE;
@@ -483,6 +706,7 @@ static UIAction Activate(ButtonId id)
     switch (id) {
         case START:
         case RESTART:
+            ResetResults();
             pending = id == START ? UI_START : UI_RESTART;
             countdown = 3;
             StopTrack();
@@ -490,7 +714,9 @@ static UIAction Activate(ButtonId id)
             break;
         case PAUSE: return UI_PAUSE;
         case RESUME: return UI_RESUME;
-        case HOME: return UI_HOME;
+        case HOME:
+            ResetResults();
+            return UI_HOME;
         case QUIT: return UI_QUIT;
         case HELP_PAGE: page = HELP; transition = 1; break;
         case BEST_PAGE: page = RECORDS; transition = 1; break;
@@ -521,8 +747,6 @@ UIAction UpdateUI(const Game *game, float dt)
 {
     if (IsKeyPressed(KEY_M)) Activate(MUTE);
     if (IsKeyPressed(KEY_F5)) Activate(RELOAD_BGM);
-    if (game->state == GAME_MENU && pending == UI_NONE && IsKeyPressed(KEY_F6))
-        LoadBackdrop(1 - backdropIndex);
     if (pending != UI_NONE) {
         float last = countdown;
         countdown = fmaxf(0, countdown - dt);
@@ -532,6 +756,7 @@ UIAction UpdateUI(const Game *game, float dt)
         }
         UIAction action = pending;
         pending = UI_NONE;
+        previous = GAME_RUNNING;
         goTime = 0.7f;
         pulse[0] = pulse[1] = recordTime = itemFraction = 0;
         SwitchTrack(GAME_RUNNING);
@@ -541,10 +766,17 @@ UIAction UpdateUI(const Game *game, float dt)
     SwitchTrack(game->state);
     transition = fmaxf(0, transition - dt * 4);
     if (game->state != previous) {
+        if (previous == GAME_OVER) ResetResults();
         if (game->state == GAME_OVER) {
             resultTime = 0;
-            // 剛破紀錄時讓慶祝旋律播完，避免同時播放兩段旋律。
-            if (!stats.newRecord || recordTime <= 1) PlayCue(FINISH);
+            finalStats = stats;
+            // 進入結算時只選一種音效；重複的成績快照不會觸發音效。
+            PlayCue(finalStats.newRecord ? FANFARE : FINISH);
+            if (!resultPanel.id) {
+                resultPanel = LoadRenderTexture(PANEL_WIDTH * 2, PANEL_HEIGHT * 2);
+                if (IsRenderTextureValid(resultPanel))
+                    SetTextureFilter(resultPanel.texture, TEXTURE_FILTER_BILINEAR);
+            }
         }
         if (game->state != GAME_RUNNING) transition = 1;
         page = ROOT;
@@ -563,7 +795,9 @@ UIAction UpdateUI(const Game *game, float dt)
     }
     Camera2D camera = Layout();
     Vector2 edge = GetScreenToWorld2D((Vector2){0, 0}, camera);
-    if (game->state != GAME_RUNNING) camera.offset.y += 32 * transition * transition * camera.zoom;
+    if (game->state == GAME_MENU && page == ROOT && gallery.current >= 0)
+        UpdateGallery(dt, camera, edge);
+    camera = MenuCamera(camera, game->state);
     Vector2 mouse = GetScreenToWorld2D(GetMousePosition(), camera);
     Button buttons[BUTTON_COUNT];
     int n = Buttons(game->state, -edge.x, edge.y, buttons);
@@ -586,11 +820,19 @@ UIAction UpdateUI(const Game *game, float dt)
     return UI_NONE;
 }
 
-static void DrawButton(Button b)
+static void DrawButton(Button b, bool result)
 {
     Rectangle r = b.box;
     float down = push[b.id];
     float hot = hover[b.id];
+    if (result) {
+        hot = Smooth(hot);
+        down = Smooth(down);
+        float lift = hot * (1 - down);
+        r.y -= 2 * lift;
+        DrawRectangleRounded((Rectangle){r.x - 6, r.y + 4, r.width + 12, r.height + 9},
+                             0.60f, 12, Fade(b.color, 0.34f * lift));
+    }
     float grow = hot * r.width * 0.023f - down * r.width * 0.04f;
     r.x -= grow;
     r.width += 2 * grow;
@@ -618,7 +860,17 @@ static void DrawButton(Button b)
         bool compact = b.id == QUIT || b.id == TEAM_PAGE || small;
         if (r.width > 100 && !compact) {
             float cx = r.x + 32;
-            if (b.id == START || b.id == RESUME) {
+            if (result && b.id == RESTART) {
+                DrawRing((Vector2){cx, y}, 9, 13, -90, 190 + 30 * hot, 32, color);
+                DrawTriangle((Vector2){cx - 2, y - 17}, (Vector2){cx - 2, y - 5},
+                             (Vector2){cx + 7, y - 11}, color);
+            } else if (result && b.id == HOME) {
+                DrawTriangle((Vector2){cx, y - 14}, (Vector2){cx - 15, y - 1},
+                             (Vector2){cx + 15, y - 1}, color);
+                Box(cx - 10, y - 2, 20, 6, color);
+                Box(cx - 10, y + 4, 7, 8, color);
+                Box(cx + 3, y + 4, 7, 8, color);
+            } else if (b.id == START || b.id == RESUME) {
                 DrawTriangle((Vector2){cx - 7, y - 12}, (Vector2){cx - 7, y + 12},
                              (Vector2){cx + 12, y}, color);
             } else if (b.id == BEST_PAGE) {
@@ -841,24 +1093,40 @@ static void Panel(Caption title)
     DrawRectangleRounded((Rectangle){-219, 100, 438, 520}, 0.4f, 12, ink);
     Card((Rectangle){-195, 80, 390, 84}, red);
     Label(Text(title), 0, 125, 46, 292, ink);
-    Label(Text(title), 0, 121, 46, 292, WHITE);
-    for (int side = -1; side <= 1; side += 2) Star(164 * side, 122, 16, gold);
-}
-
-static void DrawResults(float halfWidth)
-{
-    {
-        Color confetti[] = {gold, WHITE, sky, red};
-        float t = resultTime;
-        for (int i = 0; i < (stats.newRecord ? 88 : 36); i++) {
-            float x = (i % 2 ? 1 : -1) * (237 + (halfWidth - 250) * (i * 71 % 101) / 100 + 10 * sinf(t + i));
-            float y = fmodf(i * 113 + (95 + i % 7 * 13) * t, 780) - 30;
-            DrawRectanglePro((Rectangle){x, y, 8, 19}, (Vector2){4, 9}, 110 * t + i * 31, confetti[i % 4]);
+    Label(Text(title), 0, 121, 46, 292, title == NEW_BEST ? gold : WHITE);
+    for (int side = -1; side <= 1; side += 2) {
+        if (title == PAUSED) Star(164 * side, 122, 16, gold);
+        if (title == OVER) {
+            for (int i = 0; i < 3; i++) {
+                float x = (150 + i * 5) * side;
+                Box(x - 14 + 3 * i, 110 + i * 10, 28 - i * 6, 4, cream);
+            }
         }
     }
-    Panel(OVER);
-    float cy = 204 + 4 * sinf(resultTime * 5);
-    float cx = stats.newRecord ? -150 : 0;
+}
+
+static void DrawConfetti(Vector2 edge)
+{
+    // 固定種子的位置與速度直接由時間推算，只下落一次。
+    const Color colors[] = {gold, cream, sky, red};
+    float t = resultTime;
+    if (t >= 4) return;
+    float alpha = ResultFade() * Smooth((4 - t) / 0.7f);
+    for (int i = 0; i < 88; i++) {
+        float x = (i % 2 ? 1 : -1) * (227 + (-edge.x - 238) * (i * 71 % 101) / 100
+                                      + 14 * sinf(t * 3 + i));
+        float y = edge.y + (720 - 2 * edge.y) * ((i * 113 % 101) * 0.009f - 0.6f
+                                                 + t * (0.29f + i % 7 * 0.034f));
+        DrawRectanglePro((Rectangle){x, y, 8, 19}, (Vector2){4, 9}, 150 * t + i * 31,
+                         Fade(colors[i % 4], alpha));
+    }
+}
+
+static void DrawTrophy(void)
+{
+    float pulse = sinf(resultTime * 5);
+    float cy = 122 + 4 * pulse;
+    float cx = -158;
     for (int side = -1; side <= 1; side += 2)
         DrawRing((Vector2){cx + side * 17, cy - 8}, 7, 12, 0, 360, 24, amber);
     Box(cx - 4, cy, 8, 22, amber);
@@ -867,40 +1135,97 @@ static void DrawResults(float halfWidth)
     Box(cx - 18, cy - 21, 36, 16, gold);
     Box(cx - 21, cy - 23, 42, 5, cream);
     Star(cx, cy - 6, 10, amber);
-    if (stats.newRecord) {
-        float pulse = sinf((float)GetTime() * 5);
-        Label(Text(NEW_BEST), 6, 208, 30 + 2 * pulse, 226, gold);
-        Star(155, 206, 14 + 3 * pulse, gold);
-    }
-    Caption labels[] = {SCORE, COINS, BEST};
-    int values[] = {stats.score, stats.coins, stats.best};
-    for (int i = 0; i < 3; i++) {
-        float y = 269 + i * 62;
+    Star(158, 122, 17 + 3 * pulse, gold);
+}
+
+static int ResultNumber(int value)
+{
+    // 動畫只影響顯示數字，不改動玩法提供的成績。
+    float progress = Smooth((resultTime - 0.10f) / 0.60f);
+    return (int)round((double)value * progress);
+}
+
+static void DrawResultPanel(void)
+{
+    bool record = finalStats.newRecord;
+    Panel(record ? NEW_BEST : OVER);
+    if (record) DrawTrophy();
+
+    Label(Text(SCORE), 0, 202, 22, 130, cream);
+    for (int side = -1; side <= 1; side += 2)
+        Box(92 * side - 21, 201, 42, 3, blue);
+    Label(TextFormat("%d", ResultNumber(finalStats.score)), 0, 255, 66, 360, record ? gold : WHITE);
+
+    int values[] = {ResultNumber(finalStats.coins), finalStats.best};
+    for (int i = 0; i < 2; i++) {
+        float y = 324 + i * 62;
         DrawRectangleRounded((Rectangle){-187, y - 26, 374, 52}, 0.46f, 8, blue);
-        Badge(labels[i], -158, y);
-        Label(Text(labels[i]), -59, y, 22, 143, cream);
+        if (i == 0) Badge(COINS, -158, y);
+        else {
+            for (int j = 0; j < 3; j++)
+                Box(-170 + 9 * j, y + 2 - 7 * j, 6, 10 + 7 * j, gold);
+        }
+        Label(Text(i == 0 ? COINS : BEST), -59, y, 22, 143, cream);
         Label(TextFormat("%d", values[i]), 100, y, 29, 150, gold);
     }
+    Button buttons[BUTTON_COUNT];
+    int count = Buttons(GAME_OVER, 0, 0, buttons);
+    for (int i = 0; i < count; i++) DrawButton(buttons[i], true);
+}
+
+static void DrawResults(Camera2D camera, Vector2 edge)
+{
+    float fade = ResultFade();
+    if (fade <= 0) return;
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Fade(ink, 0.60f * fade));
+    if (finalStats.newRecord) {
+        BeginMode2D(camera);
+        DrawConfetti(edge);
+        EndMode2D();
+    }
+    // 先把面板、文字和按鈕合成同一層，淡入時不會透出彼此的底色。
+    bool buffered = fade < 1 && IsRenderTextureValid(resultPanel);
+    if (buffered) {
+        BeginTextureMode(resultPanel);
+        ClearBackground(BLANK);
+        // 半透明高亮疊在不透明按鈕上時，保留按鈕原有的不透明度。
+        rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ONE,
+                                  RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
+        BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+        BeginMode2D((Camera2D){{PANEL_WIDTH, PANEL_HEIGHT}, {0, 360}, 0, 2});
+        DrawResultPanel();
+        EndMode2D();
+        EndBlendMode();
+        EndTextureMode();
+    }
+    BeginMode2D(MenuCamera(camera, GAME_OVER));
+    if (buffered) {
+        Rectangle src = {0, 0, resultPanel.texture.width, -resultPanel.texture.height};
+        Rectangle dst = {-PANEL_WIDTH / 2, 360 - PANEL_HEIGHT / 2, PANEL_WIDTH, PANEL_HEIGHT};
+        BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);
+        DrawTexturePro(resultPanel.texture, src, dst, (Vector2){0}, 0, ColorLerp(BLANK, WHITE, fade));
+        EndBlendMode();
+    } else DrawResultPanel();
+    EndMode2D();
 }
 
 void DrawUI(const Game *game)
 {
     int w = GetScreenWidth(), h = GetScreenHeight();
+    if (w <= 0 || h <= 0) return;
+    Camera2D camera = Layout();
+    Vector2 edge = GetScreenToWorld2D((Vector2){0, 0}, camera);
     if (pending != UI_NONE) {
         DrawRectangle(0, 0, w, h, Fade(ink, 0.32f));
+    } else if (game->state == GAME_OVER) {
+        DrawResults(camera, edge);
+        return;
     } else if (game->state == GAME_MENU) {
-        DrawRectangleGradientV(0, 0, w, h, sky, cream);
-        if (IsTextureValid(backdrop) && w > 0 && h > 0) {
-            // 等比例填滿視窗，從兩側或上下置中裁切。
-            float scale = fmaxf((float)w / backdrop.width, (float)h / backdrop.height);
-            float width = backdrop.width * scale, height = backdrop.height * scale;
-            DrawTextureEx(backdrop, (Vector2){(w - width) / 2, (h - height) / 2}, 0, scale, WHITE);
-        }
+        if (gallery.current >= 0) DrawGallery(camera, edge);
+        else DrawRectangleGradientV(0, 0, w, h, sky, cream);
     } else if (game->state != GAME_RUNNING) {
         DrawRectangle(0, 0, w, h, Fade(ink, 0.55f));
     }
-    Camera2D camera = Layout();
-    Vector2 edge = GetScreenToWorld2D((Vector2){0, 0}, camera);
     BeginMode2D(camera);
     if (pending != UI_NONE || (game->state == GAME_RUNNING && goTime > 0)) {
         bool go = pending == UI_NONE;
@@ -916,10 +1241,10 @@ void DrawUI(const Game *game)
             return;
         }
     }
-    if (game->state == GAME_MENU && !IsTextureValid(backdrop)) CampusBackdrop(-edge.x, 720 - edge.y);
+    if (game->state == GAME_MENU && gallery.current < 0) CampusBackdrop(-edge.x, 720 - edge.y);
     if (game->state != GAME_RUNNING) {
         EndMode2D();
-        camera.offset.y += 32 * transition * transition * camera.zoom;
+        camera = MenuCamera(camera, game->state);
         BeginMode2D(camera);
     }
     switch (game->state) {
@@ -932,10 +1257,10 @@ void DrawUI(const Game *game)
             Box(-165, 432, 330, 2, blue);
             DrawVolume(475);
             break;
-        case GAME_OVER: DrawResults(-edge.x); break;
+        case GAME_OVER: break;
     }
     Button buttons[BUTTON_COUNT];
     int count = Buttons(game->state, -edge.x, edge.y, buttons);
-    for (int i = 0; i < count; i++) DrawButton(buttons[i]);
+    for (int i = 0; i < count; i++) DrawButton(buttons[i], false);
     EndMode2D();
 }
