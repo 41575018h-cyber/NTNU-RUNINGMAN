@@ -6,9 +6,21 @@
 #include <math.h>
 #include <stddef.h>
 
+// 地面查詢接線（玩家模組回呼）：viewZ（玩家 0、追逐者後方正值）換算里程 = distance - viewZ，
+// 再以 CampusGetSurfaceHeightAt 查斜坡平台高度；未初始化時回退 0。
+static const CampusSystem *groundCampus = NULL;
+static float groundDistance = 0.0f;
+
+static float QueryGroundAt(float x, float viewZ)
+{
+    return groundCampus ? CampusGetSurfaceHeightAt(groundCampus, x, groundDistance - viewZ) : 0.0f;
+}
+
 static void ResetRun(Game *game, CampusSystem *campus, GameState state)
 {
     *game = (Game){.state = state};
+    groundCampus = campus;
+    groundDistance = 0.0f;
     InitPlayer(&game->player);
     InitCampus(campus);
     ResetGameplay(game);
@@ -79,11 +91,15 @@ static bool UpdateGame(Game *game, CampusSystem *campus, float dt)
             // 結算畫面期間讓碰撞後仰動畫播完，不推進遊戲里程或玩法。
             else if (game->state == GAME_OVER && IsPlayerHit(&game->player))
                 UpdatePlayer(&game->player, dt);
+            // 主選單：只推進待機呼吸與姿勢平滑（教授不生成、開局倒數不扣）。
+            else if (game->state == GAME_MENU)
+                UpdatePlayerInGame(game, dt);
             break;
     }
 
     GameplayStats stats = GetGameplayStats();
     SetUIStats((UIStats){stats.score, stats.coins, stats.best, stats.newRecord});
+    groundDistance = game->distance; // 同步地面查詢里程（本幀繪製與下一幀物理共用）
     return true;
 }
 
@@ -93,6 +109,7 @@ int main(void)
     InitWindow(1280, 720, "NTNU-RUNINGMAN");
     SetTargetFPS(60);
     InitUI();
+    SetPlayerGroundHeightQuery(QueryGroundAt); // 註冊斜坡地面查詢（未註冊時玩家端回退平面 0）
 
     Camera3D camera = {0};
     camera.position = (Vector3){0, 4, 7};
@@ -110,12 +127,19 @@ int main(void)
         float dt = fminf(GetFrameTime(), 0.05f);
         if (!UpdateGame(&game, &campus, dt)) break;
 
+        // 相機隨玩家腳下坡面微幅跟隨（地面高 2.4 時同升，避免角色離開畫面；平地不變）。
+        {
+            float camGround = GetPlayerGroundHeight(game.player.position.x, 0.0f);
+            camera.position.y = 4.0f + camGround * 0.75f;
+            camera.target.y = 1.0f + camGround * 0.75f;
+        }
         BeginDrawing();
         ClearBackground(SKYBLUE);
         BeginMode3D(camera);
         DrawCampusWithSystem(&campus, game.distance);
         DrawGameplay(&game);
         DrawPlayer(&game.player);
+        DrawStudentIdShield(&game, PlayerBounds(&game.player), camera.position); // 組員學生證藍盾（不透明場景與角色之後）
         EndMode3D();
         DrawUI(&game);
         EndDrawing();

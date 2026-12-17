@@ -4,6 +4,7 @@
 #include "rlgl.h"   // rlPushMatrix／rlRotatef／rlPopMatrix（階層骨架父子矩陣變換）
 
 #include <stddef.h> // NULL
+#include <stdlib.h> // malloc／free（烘焙快取網格建構，僅首次生成時配置）
 #include <math.h>   // sinf、cosf、isfinite（擺動計算與速度檢查）
 
 // 站立與滑行時的碰撞盒高度（公尺）。滑行盒頂 0.70：金幣盒下緣為 1.0-0.35=0.65（gameplay 規格），
@@ -149,6 +150,17 @@ static bool autoChaseEnabled = true;
 
 static float jumpAnticipationLeft = 0.0f; // 起跳前微蹲蓄力的剩餘時間
 
+// 地面／斜坡狀態：currentGroundY 為最近一次 UpdatePlayer 查詢到的玩家腳下地面高度
+// （未設定查詢回呼時恆為 0.0f，與舊版寫死 Y = 0 的行為相同）；slopePitchDeg 為平滑後的
+// 坡度傾斜角（上坡正、下坡負），繪製學生根節點時以小幅傾斜套用於髖部之上。
+static float currentGroundY = 0.0f;
+static float slopePitchDeg = 0.0f;
+static PlayerGroundHeightQuery groundHeightQuery = NULL;
+static bool playerIdleMenu = false;   // 目前是否處於主選單待機（由 UpdatePlayerInGame 設定）
+static float idleAnimTime = 0.0f;      // 選單呼吸相位（僅 GAME_MENU 推進，暫停凍結）
+static float bumpTimeLeft = 0.0f;      // 學生證免疫擋撞後的彈開回穩反應剩餘時間
+static float recoilTimeLeft = 0.0f;    // 通行證擋下撞擊的受震後仰反應剩餘時間
+
 // 把數值限制在 [minValue, maxValue] 之間（速度、側傾與擺幅共用）。
 static float ClampFloat(float value, float minValue, float maxValue)
 {
@@ -172,6 +184,33 @@ void SetPlayerRunSpeed(float speed)
 float GetPlayerRunSpeed(void)
 {
     return currentRunSpeed;
+}
+
+void SetPlayerGroundHeightQuery(PlayerGroundHeightQuery query)
+{
+    groundHeightQuery = query;
+}
+
+float GetPlayerGroundHeight(float x, float viewZ)
+{
+    float h = groundHeightQuery ? groundHeightQuery(x, viewZ) : 0.0f;
+    return isfinite(h) ? h : 0.0f; // 查詢異常值一律回退平面 0，避免角色被吸入地底
+}
+
+// 依 (x, viewZ) 查詢地面高度（內部共用同上）。
+static float QueryGroundYAt(float x, float viewZ)
+{
+    return GetPlayerGroundHeight(x, viewZ);
+}
+
+// 以腳下前後各 1 公尺高度差估坡度角（上坡為正），再縮小 0.6 倍並限制在 ±9 度，
+// 避免傾斜過大讓腳穿入坡面（坡度本身由迎面高度差自然平滑，進入平台交界時亦不突跳）。
+static float SlopePitchFor(float x, float viewZ)
+{
+    float ahead = QueryGroundYAt(x, viewZ - 1.0f);   // 前方（-Z）1 公尺處
+    float behind = QueryGroundYAt(x, viewZ + 1.0f);  // 後方（+Z）1 公尺處
+    float grade = (ahead - behind) * 0.5f;
+    return ClampFloat(atanf(grade) * 57.29578f * 0.6f, -9.0f, 9.0f);
 }
 
 // 線性插值：t = 0 回傳 a、t = 1 回傳 b（滑行姿勢與陰影形變以 dt 混合時使用）。
@@ -198,6 +237,8 @@ static void ClearPowerUpsInternal(void)
     powerAnimTime = 0.0f;
     scholarshipBurstTimeLeft = 0.0f;
     shatterTimeLeft = 0.0f;
+    bumpTimeLeft = 0.0f;
+    recoilTimeLeft = 0.0f;
     scholarshipEvent = false;
     stumbleChasePending = false;
     caughtPending = false;
@@ -218,11 +259,13 @@ static float EnergyMultiplierInternal(void)
 static bool AbsorbHitInternal(void)
 {
     GameplayItemStats gs = GetGameplayItemStats();
-    // 學生證免疫優先（本地或 gameplay 任一來源）：直接抵擋，不消耗通行證、不觸發碎裂。
+    // 學生證免疫優先（本地或 gameplay 任一來源）：直接抵擋，不消耗通行證、不觸發碎裂，
+    // 角色只做短暫彈開回穩反應（bump），不絆倒、不召回教授（未進入 HIT 狀態）。
     if (invincibleTimeLeft > 0.0f || gs.remaining[ITEM_STUDENT_ID] > 0) {
+        bumpTimeLeft = 0.30f;
         return true;
     }
-    // 本地通行證：消耗次數並碎裂。
+    // 本地通行證：消耗次數並碎裂（備援碎裂由本模組繪製），並做受震後仰反應（recoil）。
     if (passCharges > 0 && passTimeLeft > 0.0f) {
         passCharges--;
         if (passCharges <= 0) {
@@ -230,11 +273,13 @@ static bool AbsorbHitInternal(void)
             passTimeLeft = 0.0f;
         }
         shatterTimeLeft = PLAYER_SHATTER_DURATION;
+        recoilTimeLeft = 0.40f;
         return true;
     }
-    // gameplay 通行證：其剩餘由 GameplayProcessRun 在碰撞處理時清除，本端僅呈現碎裂。
+    // gameplay 通行證：剩餘由 GameplayProcessRun 清除且碎裂特效由組員 DrawPassEffects 繪製，
+    // 本端不重複畫碎裂，只補角色受震後仰反應。
     if (gs.passAvailable) {
-        shatterTimeLeft = PLAYER_SHATTER_DURATION;
+        recoilTimeLeft = 0.40f;
         return true;
     }
     return false;
@@ -254,7 +299,7 @@ static void StartSlide(Player *player)
     slideStartedEvent = true;
     player->size.y = PLAYER_SLIDING_HEIGHT;
     jumpAnticipationLeft = 0.0f;
-    if (player->position.y > 0.0f && verticalVelocity > 0.0f) {
+    if (player->position.y > currentGroundY + 0.001f && verticalVelocity > 0.0f) {
         verticalVelocity = 0.0f;
     }
 }
@@ -281,6 +326,10 @@ void InitPlayer(Player *player)
     landTimeLeft = 0.0f;
     slideBlend = 0.0f;
     jumpAnticipationLeft = 0.0f;
+    currentGroundY = 0.0f; // 重開時先以平面 0 為準，首幀 Update 依該處 groundY 貼合
+    slopePitchDeg = 0.0f;
+    playerIdleMenu = false;
+    idleAnimTime = 0.0f;
     rigPoseValid = false;
     jumpStartedEvent = false;
     landedEvent = false;
@@ -300,9 +349,9 @@ void UpdatePlayer(Player *player, float dt)
     if (dt < 0.0f) {
         dt = 0.0f;
     }
-    // 地面為 Y = 0，角色不應被留在地面以下。
-    if (player->position.y < 0.0f) {
-        player->position.y = 0.0f;
+    // 地面不再寫死 Y = 0：下方步驟 1 後依目前 (x, z) 查詢 groundY，角色不應留在地面以下。
+    if (player->position.y < currentGroundY) {
+        player->position.y = currentGroundY;
         verticalVelocity = 0.0f;
     }
 
@@ -349,6 +398,15 @@ void UpdatePlayer(Player *player, float dt)
         player->position.x = targetX;
     }
 
+    // 1a. 地面查詢：換道移動後依目前 (x, z) 查 groundY 與坡度（無回呼時為平面 0）。
+    //     坡度傾斜以 0.15 秒時間常數平滑，避免進出斜坡交界時姿態突跳。
+    currentGroundY = QueryGroundYAt(player->position.x, player->position.z);
+    {
+        float slopeAlpha = dt > 0.0f ? 1.0f - expf(-dt / 0.15f) : 0.0f;
+        float slopeTarget = SlopePitchFor(player->position.x, player->position.z);
+        slopePitchDeg += (slopeTarget - slopePitchDeg) * slopeAlpha;
+    }
+
     // 換道側傾（Roll）：依與目標跑道的距離差決定想傾的角度（向移動方向傾），
     // 再以固定角速度追趕；到達目標後距離差歸零，側傾便平滑回正。
     // 碰撞反應期間不側傾，直接回到正姿。
@@ -375,7 +433,7 @@ void UpdatePlayer(Player *player, float dt)
     // 3. 跳躍輸入（W／空白鍵／上方向鍵）：僅在地面可跳，空中不能二段跳。
     //    按下先進入約 0.05 秒微蹲蓄力（見步驟 6b 計時結束時才真正離地）。
     if (!hitWasActive && (IsKeyPressed(KEY_W) || IsKeyPressed(KEY_SPACE) || IsKeyPressed(KEY_UP))) {
-        if (player->position.y <= 0.0f && jumpAnticipationLeft <= 0.0f) {
+        if (player->position.y <= currentGroundY + 0.001f && jumpAnticipationLeft <= 0.0f) {
             CancelSlide(player);
             jumpAnticipationLeft = PLAYER_JUMP_ANTICIPATION;
             jumpStartedEvent = true;
@@ -383,12 +441,13 @@ void UpdatePlayer(Player *player, float dt)
     }
 
     // 4. 重力與落地：用本幀起訖速度的平均值移動（等同先扣重力再乘 dt 的梯形積分），
-    //    最高點與滯空時間接近理論值、不隨幀率明顯偏差；低於地面時停在 Y = 0。
-    if (player->position.y > 0.0f || verticalVelocity != 0.0f) {
+    //    最高點與滯空時間接近理論值、不隨幀率明顯偏差；著地基準改為目前 groundY。
+    //    下坡時地面離開腳下會自然進入自由落體（vy 由 0 累積），不會瞬間閃回 0。
+    if (player->position.y > currentGroundY + 0.001f || verticalVelocity != 0.0f) {
         float yBefore = player->position.y;
         float vyBefore = verticalVelocity;
         // 空中滑行（Jump-Cancel 後）以雙倍重力急墜，觸地後恢復一般重力接續滑行。
-        float gravity = (slideTimeLeft > 0.0f && player->position.y > 0.0f)
+        float gravity = (slideTimeLeft > 0.0f && player->position.y > currentGroundY + 0.001f)
             ? PLAYER_GRAVITY * 2.0f : PLAYER_GRAVITY;
         // 滯空感：接近最高點（|vy| 小）且非急墜時減輕重力，頂點停留稍久（峰高變化 <2 公分）。
         if (slideTimeLeft <= 0.0f && fabsf(verticalVelocity) < 1.5f) {
@@ -396,10 +455,10 @@ void UpdatePlayer(Player *player, float dt)
         }
         verticalVelocity -= gravity * dt;
         player->position.y += vyBefore * dt - 0.5f * gravity * dt * dt;
-        if (player->position.y <= 0.0f) {
-            player->position.y = 0.0f;
+        if (player->position.y <= currentGroundY + 0.001f) {
+            player->position.y = currentGroundY;
             verticalVelocity = 0.0f;
-            if (yBefore > 0.0f) {
+            if (yBefore > currentGroundY + 0.001f) {
                 landedEvent = true;
                 // 觸地進入落地緩衝（除非正在滑行，滑行姿勢優先）。
                 if (slideTimeLeft <= 0.0f) {
@@ -407,6 +466,11 @@ void UpdatePlayer(Player *player, float dt)
                 }
             }
         }
+    }
+    // 4a. 貼坡：著地（vy = 0）且腳下地面高於腳底時直接跟隨上坡（奔跑／滑行一致）；
+    //     地面低於腳底則不拉扯，由上方重力平滑落下。
+    if (verticalVelocity == 0.0f && player->position.y < currentGroundY) {
+        player->position.y = currentGroundY;
     }
 
     // 5. 滑行計時：時間走完自動恢復站立；尚未走完維持變矮的高度。
@@ -433,7 +497,7 @@ void UpdatePlayer(Player *player, float dt)
         jumpAnticipationLeft -= dt;
         if (jumpAnticipationLeft <= 0.0f) {
             jumpAnticipationLeft = 0.0f;
-            if (player->position.y <= 0.0f && hitTimeLeft <= 0.0f) {
+            if (player->position.y <= currentGroundY + 0.001f && hitTimeLeft <= 0.0f) {
                 CancelSlide(player);
                 verticalVelocity = PLAYER_JUMP_VELOCITY;
                 jumpStartedEvent = true;
@@ -470,30 +534,33 @@ void UpdatePlayer(Player *player, float dt)
         if (passTimeLeft <= 0.0f) { passTimeLeft = 0.0f; passCharges = 0; } // 到期未用完也清除次數
     }
     {
-        // gameplay 通行證消耗偵測：剩餘由 >0.1 秒突然歸零（非自然到期）→ 觸發碎裂特效。
+        // gameplay 通行證消耗偵測：剩餘由 >0.1 秒突然歸零（非自然到期）→ 角色受震後仰反應；
+        // 碎裂特效由組員 DrawPassEffects 繪製，本模組不重複畫（本地消耗才由本模組畫備援碎裂）。
         GameplayItemStats gs = GetGameplayItemStats();
         float nowPass = (float)gs.remaining[ITEM_CAMPUS_PASS];
         if (prevPassRemaining > 0.1f && nowPass <= 0.0f) {
-            shatterTimeLeft = PLAYER_SHATTER_DURATION;
+            recoilTimeLeft = 0.40f;
         }
         prevPassRemaining = nowPass;
     }
     if (scholarshipBurstTimeLeft > 0.0f) { scholarshipBurstTimeLeft -= dt; if (scholarshipBurstTimeLeft < 0.0f) scholarshipBurstTimeLeft = 0.0f; }
     if (shatterTimeLeft > 0.0f) { shatterTimeLeft -= dt; if (shatterTimeLeft < 0.0f) shatterTimeLeft = 0.0f; }
+    if (bumpTimeLeft > 0.0f) { bumpTimeLeft -= dt; if (bumpTimeLeft < 0.0f) bumpTimeLeft = 0.0f; }
+    if (recoilTimeLeft > 0.0f) { recoilTimeLeft -= dt; if (recoilTimeLeft < 0.0f) recoilTimeLeft = 0.0f; }
 
     // 7. 奔跑動畫週期：僅著地奔跑時推進（滑行、跳躍、落地緩衝與碰撞時暫停擺動），
     //    推進量 = 目前遊戲速度換算的角速度 × dt，與幀率無關、隨速度加快。
     //    DrawPlayer 以 sin(runCycle) 計算左右手腳的前後擺動，暫停時週期不會累加。
     if (hitTimeLeft <= 0.0f && slideTimeLeft <= 0.0f && landTimeLeft <= 0.0f &&
-        player->position.y <= 0.0f && verticalVelocity == 0.0f) {
+        player->position.y <= currentGroundY + 0.001f && verticalVelocity == 0.0f) {
         runCycle += currentRunSpeed * EnergyMultiplierInternal() * PLAYER_RUN_CYCLE_PER_SPEED * dt; // 能量飲料連動跨步頻率
         // 相位超過一圈多就扣掉，避免長時間遊玩後弧度過大造成精度下降。
         while (runCycle > 6.2831855f) {
             runCycle -= 6.2831855f;
         }
     }
-    // 空中計時：離地時以 dt 累加（供 BuildTargetPose 的手腳平衡微抖相位），著地歸零。
-    if (player->position.y > 0.0f) {
+    // 空中計時：離地（高於 groundY）時以 dt 累加（供 BuildTargetPose 的手腳平衡微抖相位），著地歸零。
+    if (player->position.y > currentGroundY + 0.001f) {
         airTime += dt;
     } else {
         airTime = 0.0f;
@@ -523,8 +590,20 @@ void UpdatePlayerInGame(Game *game, float dt)
     if (game == NULL) {
         return;
     }
-    // 僅在 GAME_RUNNING 接收操作；GAME_MENU、GAME_PAUSED、GAME_OVER 皆不更新，
+    // 僅在 GAME_RUNNING 接收操作；GAME_MENU 只推進待機呼吸相位與姿勢平滑（教授不生成、
+    // 開局 4.5 秒倒數不啟動），GAME_PAUSED／GAME_OVER 皆不更新以完全凍結，
     // 並清除事件旗標，避免暫停期間誤播「剛跳起／剛落地」的音效。
+    playerIdleMenu = game->state == GAME_MENU;
+    if (game->state == GAME_MENU) {
+        if (dt > 0.0f) {
+            idleAnimTime += dt;
+        }
+        UpdateRigPoseSmoothing(&game->player, dt);
+        jumpStartedEvent = false;
+        landedEvent = false;
+        slideStartedEvent = false;
+        return;
+    }
     if (game->state != GAME_RUNNING) {
         jumpStartedEvent = false;
         landedEvent = false;
@@ -543,7 +622,7 @@ void UpdatePlayerInGame(Game *game, float dt)
 bool IsPlayerJumping(const Player *player)
 {
     // 離地期間的總稱（含上升與下落）；細分上升／下落請用下面兩個查詢。
-    return player != NULL && (player->position.y > 0.0f || verticalVelocity > 0.0f);
+    return player != NULL && (player->position.y > currentGroundY + 0.001f || verticalVelocity > 0.0f);
 }
 
 bool IsPlayerRising(const Player *player)
@@ -553,14 +632,14 @@ bool IsPlayerRising(const Player *player)
 
 bool IsPlayerFalling(const Player *player)
 {
-    return player != NULL && player->position.y > 0.0f && verticalVelocity <= 0.0f;
+    return player != NULL && player->position.y > currentGroundY + 0.001f && verticalVelocity <= 0.0f;
 }
 
 bool IsPlayerLanding(const Player *player)
 {
     // 緩衝期間若被起跳的垂直速度帶離地面，或已被滑行／碰撞接管，則不算 Landing。
     return player != NULL && landTimeLeft > 0.0f &&
-           player->position.y <= 0.0f && verticalVelocity == 0.0f &&
+           player->position.y <= currentGroundY + 0.001f && verticalVelocity == 0.0f &&
            slideTimeLeft <= 0.0f && hitTimeLeft <= 0.0f;
 }
 
@@ -576,7 +655,7 @@ bool IsPlayerSliding(const Player *player)
 
 bool IsPlayerGrounded(const Player *player)
 {
-    return player != NULL && player->position.y <= 0.0f && verticalVelocity <= 0.0f;
+    return player != NULL && player->position.y <= currentGroundY + 0.001f && verticalVelocity <= 0.0f;
 }
 
 bool IsPlayerHit(const Player *player)
@@ -899,6 +978,268 @@ static Color ShadeColor(Color color, float factor)
     shaded.a = 255;
     return shaded;
 }
+
+// ---- 烘焙快取網格繪製（效能核心）----
+// 原生 DrawSphere／DrawCapsule／DrawCylinderEx 每呼叫一次就生成並上傳一次 Mesh，
+// 學生＋追逐者合計約六千個圖元／幀時造成明顯卡頓（實測約 13 FPS）。
+// 模型建構全在固定局部座標（姿勢變化只經矩陣堆疊，不烘進頂點），故每幀呼叫順序與
+// 座標完全重複：依呼叫序快取「局部座標已烘焙」的 Mesh（每槽只生成一次並 UploadMesh），
+// 之後每幀僅 DrawMesh 重用——與原生路徑相同的堆疊套用方式，巢狀節點下位置正確。
+// alpha < 255 的特效圖元（陰影／波紋／星光等，數量少）仍回退原生呼叫，確保透明混色正確。
+static Material primMaterial;
+static bool primMaterialReady = false;
+static const Matrix primIdentity = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                                    0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+static Mesh studentPrimCache[4096];
+static Mesh chaserPrimCache[4096];
+static int primStream = 0; // 0 學生（DrawPlayer 重置）、1 追逐者（DrawProfessorChaser 重置）
+static int primIndex[2] = {0, 0};
+
+static Material PrimGetMaterial(Color color)
+{
+    if (!primMaterialReady) {
+        primMaterial = LoadMaterialDefault();
+        primMaterialReady = true;
+    }
+    primMaterial.maps[MATERIAL_MAP_DIFFUSE].color = color;
+    return primMaterial;
+}
+
+static Mesh *PrimNextSlot(void)
+{
+    int idx = primIndex[primStream]++;
+    if (idx < 0 || idx >= 4096) return NULL;
+    return primStream == 1 ? &chaserPrimCache[idx] : &studentPrimCache[idx];
+}
+
+// 與方向 dir 垂直的單位基底（u、v）：供圓柱／膠囊側面頂點計算（純座標運算，不經矩陣堆疊組合）。
+static void PrimBasis(Vector3 dir, Vector3 *outU, Vector3 *outV)
+{
+    Vector3 helper;
+    float len;
+    if (fabsf(dir.y) < 0.9f) {
+        helper = (Vector3){0.0f, 1.0f, 0.0f};
+    } else {
+        helper = (Vector3){1.0f, 0.0f, 0.0f};
+    }
+    outU->x = dir.y * helper.z - dir.z * helper.y;
+    outU->y = dir.z * helper.x - dir.x * helper.z;
+    outU->z = dir.x * helper.y - dir.y * helper.x;
+    len = sqrtf(outU->x * outU->x + outU->y * outU->y + outU->z * outU->z);
+    if (len < 0.000001f) {
+        *outU = (Vector3){1.0f, 0.0f, 0.0f};
+    } else {
+        outU->x /= len;
+        outU->y /= len;
+        outU->z /= len;
+    }
+    outV->x = dir.y * outU->z - dir.z * outU->y;
+    outV->y = dir.z * outU->x - dir.x * outU->z;
+    outV->z = dir.x * outU->y - dir.y * outU->x;
+}
+
+// 旋轉體生成器：沿 startPos + dir*axial 的輪廓點繞軸旋轉，烘焙成索引網格（頂點共用，只生成一次）。
+static Mesh PrimBuildRevolve(Vector3 startPos, Vector3 dir, const float *axial, const float *rad, int profileCount, int sides)
+{
+    Vector3 bu;
+    Vector3 bv;
+    Mesh mesh = {0};
+    int vertCount = profileCount * sides;
+    int idxCount = (profileCount - 1) * sides * 6;
+    int i;
+    int j;
+    int k = 0;
+    mesh.vertices = (float *)malloc(sizeof(float) * 3 * (unsigned int)vertCount);
+    mesh.normals = (float *)malloc(sizeof(float) * 3 * (unsigned int)vertCount);
+    mesh.colors = (unsigned char *)malloc(sizeof(unsigned char) * 4 * (unsigned int)vertCount);
+    mesh.indices = (unsigned short *)malloc(sizeof(unsigned short) * (unsigned int)idxCount);
+    if (!mesh.vertices || !mesh.normals || !mesh.colors || !mesh.indices) {
+        free(mesh.vertices);
+        free(mesh.normals);
+        free(mesh.colors);
+        free(mesh.indices);
+        mesh = (Mesh){0};
+        return mesh;
+    }
+    PrimBasis(dir, &bu, &bv);
+    for (i = 0; i < profileCount; i++) {
+        for (j = 0; j < sides; j++) {
+            float a = 6.2831853f * (float)j / (float)sides;
+            float c = cosf(a);
+            float s = sinf(a);
+            int vi = i * sides + j;
+            mesh.vertices[vi * 3] = startPos.x + dir.x * axial[i] + (bu.x * c + bv.x * s) * rad[i];
+            mesh.vertices[vi * 3 + 1] = startPos.y + dir.y * axial[i] + (bu.y * c + bv.y * s) * rad[i];
+            mesh.vertices[vi * 3 + 2] = startPos.z + dir.z * axial[i] + (bu.z * c + bv.z * s) * rad[i];
+            mesh.normals[vi * 3] = bu.x * c + bv.x * s;
+            mesh.normals[vi * 3 + 1] = bu.y * c + bv.y * s;
+            mesh.normals[vi * 3 + 2] = bu.z * c + bv.z * s;
+            mesh.colors[vi * 4] = 255;
+            mesh.colors[vi * 4 + 1] = 255;
+            mesh.colors[vi * 4 + 2] = 255;
+            mesh.colors[vi * 4 + 3] = 255;
+        }
+    }
+    for (i = 0; i + 1 < profileCount; i++) {
+        for (j = 0; j < sides; j++) {
+            int jw = (j + 1) % sides;
+            unsigned short a = (unsigned short)(i * sides + j);
+            unsigned short b = (unsigned short)(i * sides + jw);
+            unsigned short c = (unsigned short)((i + 1) * sides + jw);
+            unsigned short d = (unsigned short)((i + 1) * sides + j);
+            mesh.indices[k++] = a;
+            mesh.indices[k++] = b;
+            mesh.indices[k++] = c;
+            mesh.indices[k++] = a;
+            mesh.indices[k++] = c;
+            mesh.indices[k++] = d;
+        }
+    }
+    mesh.vertexCount = vertCount;
+    mesh.triangleCount = idxCount / 3;
+    UploadMesh(&mesh, false);
+    return mesh;
+}
+
+static void DrawCachedSphereEx(Vector3 center, float radius, int rings, int slices, Color color)
+{
+    Mesh *slot;
+    int i;
+    if (radius <= 0.0f) return;
+    if (color.a < 255) { // 透明圖元回退原生繪製（混色正確，數量少）
+        DrawSphereEx(center, radius, rings, slices, color);
+        return;
+    }
+    if (rings < 1) rings = 1;
+    if (rings > 16) rings = 16;
+    if (slices < 3) slices = 3;
+    if (slices > 20) slices = 20;
+    slot = PrimNextSlot();
+    if (slot == NULL) {
+        DrawSphereEx(center, radius, rings, slices, color);
+        return;
+    }
+    if (slot->vertexCount <= 0) {
+        float axial[17];
+        float rad[17];
+        Vector3 startPos = {center.x, center.y - radius, center.z};
+        for (i = 0; i <= rings; i++) {
+            float lat = -1.5707963f + 3.14159265f * (float)i / (float)rings;
+            axial[i] = radius * (sinf(lat) + 1.0f);
+            rad[i] = radius * cosf(lat);
+        }
+        *slot = PrimBuildRevolve(startPos, (Vector3){0.0f, 1.0f, 0.0f}, axial, rad, rings + 1, slices);
+    }
+    DrawMesh(*slot, PrimGetMaterial(color), primIdentity);
+}
+
+static void DrawCachedSphere(Vector3 center, float radius, Color color)
+{
+    DrawCachedSphereEx(center, radius, 8, 8, color);
+}
+
+// 兩點間錐度圓柱：輪廓 (axial, radius) = (0,0) 端蓋→(0,r1)→(len,r2)→(len,0) 端蓋，烘焙快取。
+static void DrawCachedCylinderBetween(Vector3 startPos, Vector3 endPos,
+                                      float startRadius, float endRadius, int sides, Color color)
+{
+    Vector3 dir = {endPos.x - startPos.x, endPos.y - startPos.y, endPos.z - startPos.z};
+    float length = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    Mesh *slot;
+    if (length < 0.000001f || startRadius <= 0.0f || endRadius <= 0.0f) return;
+    if (color.a < 255) { // 透明圖元回退原生繪製（混色正確，數量少）
+        DrawCylinderEx(startPos, endPos, startRadius, endRadius, sides, color);
+        return;
+    }
+    if (sides < 3) sides = 3;
+    if (sides > 20) sides = 20;
+    dir.x /= length;
+    dir.y /= length;
+    dir.z /= length;
+    slot = PrimNextSlot();
+    if (slot == NULL) {
+        DrawCylinderEx(startPos, endPos, startRadius, endRadius, sides, color);
+        return;
+    }
+    if (slot->vertexCount <= 0) {
+        float axial[4] = {0.0f, 0.0f, length, length};
+        float rad[4] = {0.0f, startRadius, endRadius, 0.0f};
+        *slot = PrimBuildRevolve(startPos, dir, axial, rad, 4, sides);
+    }
+    DrawMesh(*slot, PrimGetMaterial(color), primIdentity);
+}
+
+static void DrawCachedCylinderEx(Vector3 startPos, Vector3 endPos, float startRadius, float endRadius, int sides, Color color)
+{
+    DrawCachedCylinderBetween(startPos, endPos, startRadius, endRadius, sides, color);
+}
+
+static void DrawCachedCylinder(Vector3 position, float radiusTop, float radiusBottom, float height, int sides, Color color)
+{
+    float half = height * 0.5f;
+    DrawCachedCylinderBetween((Vector3){position.x, position.y - half, position.z},
+                              (Vector3){position.x, position.y + half, position.z},
+                              radiusBottom, radiusTop, sides, color);
+}
+
+static void DrawCachedCapsule(Vector3 startPos, Vector3 endPos, float radius, int rings, int slices, Color color)
+{
+    Vector3 dir = {endPos.x - startPos.x, endPos.y - startPos.y, endPos.z - startPos.z};
+    float length = sqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    Mesh *slot;
+    if (radius <= 0.0f || length < 0.000001f) return;
+    if (color.a < 255) { // 透明圖元回退原生繪製（混色正確，數量少）
+        DrawCapsule(startPos, endPos, radius, rings, slices, color);
+        return;
+    }
+    if (rings < 1) rings = 1;
+    if (rings > 16) rings = 16;
+    if (slices < 3) slices = 3;
+    if (slices > 20) slices = 20;
+    if (radius <= 0.012f) { // 微型膠囊：只畫圓柱段（端點埋在表面下，與原快速路徑相同外觀）
+        DrawCachedCylinderBetween(startPos, endPos, radius, radius, 6, color);
+        return;
+    }
+    dir.x /= length;
+    dir.y /= length;
+    dir.z /= length;
+    slot = PrimNextSlot();
+    if (slot == NULL) {
+        DrawCapsule(startPos, endPos, radius, rings, slices, color);
+        return;
+    }
+    if (slot->vertexCount <= 0) {
+        float axial[36];
+        float rad[36];
+        int pc = 0;
+        int s;
+        Vector3 origin = {startPos.x - dir.x * radius, startPos.y - dir.y * radius, startPos.z - dir.z * radius};
+        for (s = 0; s <= rings; s++) { // 起端半球：tip(axial0) → 赤道(axial=radius)
+            float t = (float)s / (float)rings;
+            float half = 1.5707963f * t;
+            axial[pc] = radius * (1.0f - cosf(half));
+            rad[pc] = radius * sinf(half);
+            pc++;
+        }
+        axial[pc] = radius + length;
+        rad[pc] = radius;
+        pc++;
+        for (s = 1; s <= rings; s++) { // 末端半球：赤道 → tip
+            float t = (float)s / (float)rings;
+            float half = 1.5707963f * t;
+            axial[pc] = radius + length + radius * sinf(half);
+            rad[pc] = radius * cosf(half);
+            pc++;
+        }
+        *slot = PrimBuildRevolve(origin, dir, axial, rad, pc, slices);
+    }
+    DrawMesh(*slot, PrimGetMaterial(color), primIdentity);
+}
+
+#define DrawSphere DrawCachedSphere
+#define DrawSphereEx DrawCachedSphereEx
+#define DrawCapsule DrawCachedCapsule
+#define DrawCylinderEx DrawCachedCylinderEx
+#define DrawCylinder DrawCachedCylinder
 
 // 在目前矩陣空間的中心點畫被拉伸的橢圓球（sx／sy／sz 為各軸倍率），
 // 用於橢圓臉型、骨盆與手掌，避免方塊感。
@@ -2280,7 +2621,20 @@ static void DrawRigPlayer(const Player *player, const PlayerRigPose *pose)
     float scaleY = pose->scaleY > 0.0f ? pose->scaleY : 1.0f;
     float scaleXZ = pose->scaleXZ > 0.0f ? pose->scaleXZ : 1.0f;
     rlPushMatrix();
-    rlTranslatef(base.x, base.y, base.z + pose->rootBackOffset); // HIT 跌倒時根節點後移，不伸入障礙盒
+    {
+        // 視覺反應疊加（不影響碰撞判定，以剩餘時間衰減）：
+        // 坡度傾斜（上坡前傾、下坡後收）；通行證受震後仰最大、學生證彈開回穩次之；
+        // 獎學金拾取輕快躍動僅著地時加小跳，避免干擾跳躍弧線。
+        float reactionPitch = -slopePitchDeg +
+            (recoilTimeLeft / 0.40f) * 10.0f + (bumpTimeLeft / 0.30f) * 6.0f;
+        float celebrateHop = 0.0f;
+        if (scholarshipBurstTimeLeft > 0.0f && base.y <= currentGroundY + 0.001f) {
+            float prog = 1.0f - scholarshipBurstTimeLeft / PLAYER_BURST_DURATION;
+            celebrateHop = sinf(prog * 3.14159265f) * 0.07f;
+        }
+        rlTranslatef(base.x, base.y + celebrateHop, base.z + pose->rootBackOffset); // HIT 跌倒時根節點後移，不伸入障礙盒
+        rlRotatef(reactionPitch, 1.0f, 0.0f, 0.0f);
+    }
     rlRotatef(-laneRoll * RAD2DEG, 0.0f, 0.0f, 1.0f);
     rlScalef(scaleXZ, scaleY, scaleXZ);
     // 骨盆 Root 節點。
@@ -2424,9 +2778,32 @@ static void BuildTargetPose(const Player *player, PlayerRigPose *pose)
         return;
     }
 
+    // 主選單待機：自然呼吸（胸腔微起伏、骨盆微沉）與放鬆站姿，不做奔跑循環；
+    // 教授開局緊追只在正式奔跑首幀才啟動（見 UpdatePlayer 內建追逐更新）。
+    if (playerIdleMenu) {
+        float breath = sinf(idleAnimTime * 1.7f);
+        pose->pelvisHeight = 0.98f + 0.004f * breath;
+        pose->pelvisPitchDeg = -1.0f;
+        pose->torsoPitchDeg = -2.0f + 1.4f * breath;
+        pose->headPitchDeg = 3.0f - 1.0f * breath;
+        pose->headYawDeg = 4.0f * sinf(idleAnimTime * 0.5f);
+        pose->hipLeftDeg = 4.0f;
+        pose->hipRightDeg = -3.0f;
+        pose->kneeLeftDeg = -5.0f;
+        pose->kneeRightDeg = -5.0f;
+        pose->shoulderLeftDeg = 0.0f;
+        pose->shoulderRightDeg = 0.0f;
+        pose->shoulderOutLeftDeg = 9.0f;
+        pose->shoulderOutRightDeg = 9.0f;
+        pose->elbowLeftDeg = 14.0f;
+        pose->elbowRightDeg = 14.0f;
+        pose->scaleY = 1.0f + 0.008f * breath;
+        return;
+    }
+
     // 滑行：空中急墜為前傾收腿，著地為帥氣側身滑剷（骨盆貼地、上身後仰側扭、雙臂張開平衡）。
     if (IsPlayerSliding(player)) {
-        if (player->position.y > 0.0f) {
+        if (player->position.y > currentGroundY + 0.001f) {
             // 空中按 S 急墜：身體前傾收腿加速下壓。
             pose->pelvisHeight = 0.80f;
             pose->pelvisPitchDeg = -14.0f;
@@ -2630,16 +3007,23 @@ static void BuildTargetPose(const Player *player, PlayerRigPose *pose)
         float absSwing = swing >= 0.0f ? swing : -swing;
         float animSpeed = currentRunSpeed * EnergyMultiplierInternal(); // 能量飲料連動動畫速度
         float angleFactor = ClampFloat(animSpeed / RUN_SPEED, 0.9f, 1.5f);
+        // 能量飲料：跨步頻率由 runCycle 推進倍率連動，此處前傾改以遊戲速度封頂後再加 4 度，
+        // 避免高速時被 24 度上限卡住而無差異；磁鐵：持續吸幣時擺幅與彈跳微幅增強（活力感）。
+        bool magnetOn = magnetTimeLeft > 0.0f || GetGameplayItemStats().remaining[ITEM_CREDIT_MAGNET] > 0;
+        if (magnetOn) {
+            angleFactor = ClampFloat(angleFactor * 1.07f, 0.9f, 1.55f);
+        }
         float leftArmSwing = -swing;
         float rightArmSwing = swing;
         float leftForward = leftArmSwing > 0.0f ? leftArmSwing : 0.0f;
         float rightForward = rightArmSwing > 0.0f ? rightArmSwing : 0.0f;
         const float halfCircle = 3.14159265f; // 對腳相位差半圈（PI 巨集已被 raylib 占用）
-        pose->pelvisHeight = 0.975f + 0.034f * absSwing;
+        pose->pelvisHeight = 0.975f + (magnetOn ? 0.042f : 0.034f) * absSwing;
         pose->pelvisPitchDeg = -3.0f;
         pose->pelvisYawDeg = -16.0f * swing * angleFactor; // 腰扭加大（與胸腔反向總扭轉約 32 度）
         pose->pelvisRollDeg = 4.5f * swing;
-        pose->torsoPitchDeg = -ClampFloat(12.0f + 0.9f * animSpeed, 16.0f, 24.0f); // 前傾加深（能量飲料時更前傾）
+        pose->torsoPitchDeg = -(ClampFloat(12.0f + 0.9f * currentRunSpeed, 16.0f, 24.0f) +
+                                (EnergyMultiplierInternal() > 1.0f ? 4.0f : 0.0f)); // 前傾隨速度加深，能量飲料再額外前傾
         pose->torsoYawDeg = 16.0f * swing * angleFactor + laneRoll * RAD2DEG * 0.5f;
         pose->torsoRollDeg = -4.0f * swing;
         pose->headPitchDeg = -pose->torsoPitchDeg * 0.62f;
@@ -2721,7 +3105,12 @@ static void DrawGroundShadow(const Player *player)
 {
     static const float layerRadii[4] = {0.56f, 0.47f, 0.39f, 0.32f};
     static const float layerAlphas[4] = {0.03f, 0.08f, 0.16f, 0.26f};
-    float heightScale = ClampFloat(1.0f - player->position.y * 0.26f, 0.42f, 1.0f);
+    float groundY = QueryGroundYAt(player->position.x, player->position.z);
+    float airHeight = player->position.y - groundY;
+    if (airHeight < 0.0f) {
+        airHeight = 0.0f;
+    }
+    float heightScale = ClampFloat(1.0f - airHeight * 0.26f, 0.42f, 1.0f);
     float landSpread = 1.0f;
     float runStretch = 0.0f;
     float scaleX;
@@ -2742,7 +3131,7 @@ static void DrawGroundShadow(const Player *player)
     scaleZ = (1.0f + 0.20f * runStretch) * LerpFloat(1.0f, 1.75f, slideBlend) * landSpread;
     rotationDeg = (laneRoll * 0.8f + slideBlend * 1.05f) * RAD2DEG;
     rlPushMatrix();
-    rlTranslatef(centerX, 0.01f, centerZ);
+    rlTranslatef(centerX, groundY + 0.02f, centerZ); // 貼合斜坡地面高度 +2 公分防 Z-fighting
     rlRotatef(rotationDeg, 0.0f, 1.0f, 0.0f);
     rlScalef(scaleX, 1.0f, scaleZ);
     for (layer = 0; layer < 4; layer++) {
@@ -2759,29 +3148,32 @@ static void DrawGroundShadow(const Player *player)
 }
 
 // 道具特效（全部以 powerAnimTime 為相位，僅 UpdatePlayer 推進 → 暫停自動凍結）。
-// 學生證：半透明藍色球形護盾（脈動）＋線框；磁鐵：腳底紫色擴散波紋三環；
-// 能量飲料：身後橘金速度線粒子（向後流動）；滿分考卷：金色星光環繞；
-// 通行證：翠綠六角網格防護罩（低細分線框球）＋消耗時碎裂擴散；獎學金：一次性金色噴發＋光波。
+// 去重原則：組員 DrawGameplay 已畫磁鐵波紋／速度線／考卷星光／通行證六角罩＋碎裂／
+// 獎學金噴發，學生證藍盾由組員 DrawStudentIdShield 畫（main 於 DrawPlayer 後呼叫）；
+// 本函式只在本地備援計時生效且組員統計未生效時畫同類備援特效，避免雙重疊加。
+// 暈眩星圈為角色專屬反應（組員無此項），維持本模組繪製。
 static void DrawPowerUpEffects(const Player *player)
 {
     Vector3 center = {player->position.x, player->position.y + 0.95f, player->position.z};
     int i;
     GameplayItemStats gs = GetGameplayItemStats();
-    bool fxInv = invincibleTimeLeft > 0.0f || gs.remaining[ITEM_STUDENT_ID] > 0;
-    bool fxMagnet = magnetTimeLeft > 0.0f || gs.remaining[ITEM_CREDIT_MAGNET] > 0;
-    bool fxEnergy = energyDrinkTimeLeft > 0.0f || gs.remaining[ITEM_ENERGY_DRINK] > 0;
-    bool fxExam = examTimeLeft > 0.0f || gs.remaining[ITEM_PERFECT_EXAM] > 0;
-    bool fxPass = (passCharges > 0 && passTimeLeft > 0.0f) || gs.passAvailable;
+    // 去重：組員統計生效時由組員特效負責，本端同類特效不重畫（僅本地備援時畫）。
+    bool fxInv = invincibleTimeLeft > 0.0f && gs.remaining[ITEM_STUDENT_ID] <= 0;
+    bool fxMagnet = magnetTimeLeft > 0.0f && gs.remaining[ITEM_CREDIT_MAGNET] <= 0;
+    bool fxEnergy = energyDrinkTimeLeft > 0.0f && gs.remaining[ITEM_ENERGY_DRINK] <= 0;
+    bool fxExam = examTimeLeft > 0.0f && gs.remaining[ITEM_PERFECT_EXAM] <= 0;
+    bool fxPass = (passCharges > 0 && passTimeLeft > 0.0f) && !gs.passAvailable;
     if (fxInv) {
         float r = 1.02f + 0.04f * sinf(powerAnimTime * 6.0f);
         DrawSphereEx(center, r, 12, 16, Fade((Color){70, 150, 255, 255}, 0.18f));
         DrawSphereWires(center, r, 8, 12, Fade((Color){120, 190, 255, 255}, 0.35f));
     }
     if (fxMagnet) {
+        float groundY = QueryGroundYAt(player->position.x, player->position.z);
         for (i = 0; i < 3; i++) {
             float phase = FractFloat(powerAnimTime * 0.6f + (float)i / 3.0f);
             float rr = 0.4f + phase * 2.2f;
-            DrawCylinder((Vector3){player->position.x, 0.02f + (float)i * 0.012f, player->position.z},
+            DrawCylinder((Vector3){player->position.x, groundY + 0.03f + (float)i * 0.012f, player->position.z},
                          rr, rr, 0.012f, 28, Fade((Color){170, 90, 255, 255}, (1.0f - phase) * 0.32f));
         }
     }
@@ -2866,6 +3258,8 @@ void DrawPlayer(const Player *player)
     if (!rigPoseValid) {
         UpdateRigPoseSmoothing(player, 0.0f);
     }
+    primStream = 0;
+    primIndex[0] = 0; // 學生烘焙快取依呼叫序索引（每幀重置，先前幀已生成的槽位直接重用）
     DrawGroundShadow(player);
     DrawRigPlayer(player, &currentRigPose);
     DrawPowerUpEffects(player); // 道具特效（護盾／波紋／殘影／星光／碎裂／噴發）
@@ -2922,6 +3316,7 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
     bool hitEdge;
     bool stumbleEvent;
     float followAlpha;
+    float chaserGroundY = 0.0f; // 本幀追逐者腳下地面高度（下方依自身位置查詢）
     if (chaser == NULL || player == NULL) {
         return;
     }
@@ -3003,6 +3398,12 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
     followAlpha = 1.0f - expf(-dt / 0.15f);
     chaser->laneX += ((player->position.x + 0.35f) - chaser->laneX) * followAlpha;
     chaser->position.x = chaser->laneX;
+    // 斜坡同步：依追逐者自身 (x, z) 查詢地面與坡度（換道延遲後位置），坡度傾斜平滑趨近。
+    chaserGroundY = QueryGroundYAt(chaser->position.x, chaser->position.z);
+    {
+        float slopeTarget = SlopePitchFor(chaser->position.x, chaser->position.z);
+        chaser->slopePitchDeg += (slopeTarget - chaser->slopePitchDeg) * followAlpha;
+    }
     // 前後距離：畫面外跑入（固定相對速度 11.0 公尺／秒衝刺，約 0.5 秒到達才撲抓）／緊追貼近 chaseDistance
     // （開局 +0.82／重追 +0.80）／撲抓貼近 +0.85／無緊追時加速退後至 >+6.0 隱藏。
     if (chaser->runInTimeLeft > 0.0f) {
@@ -3036,12 +3437,12 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
     // 同步閃避：玩家起跳沿 → 教授起跳；玩家滑行中 → 教授低頭（鏡像同一批障礙物）。
     {
         bool pJump = IsPlayerJumping(player);
-        if (pJump && !chaser->prevPlayerJumping && chaser->position.y <= 0.0f && chaser->verticalVelocity == 0.0f) {
+        if (pJump && !chaser->prevPlayerJumping && chaser->position.y <= chaserGroundY + 0.001f && chaser->verticalVelocity == 0.0f) {
             chaser->verticalVelocity = 11.0f;
         }
         chaser->prevPlayerJumping = pJump;
     }
-    if (IsPlayerSliding(player) && chaser->slideTimeLeft <= 0.0f && chaser->position.y <= 0.0f) {
+    if (IsPlayerSliding(player) && chaser->slideTimeLeft <= 0.0f && chaser->position.y <= chaserGroundY + 0.001f) {
         chaser->slideTimeLeft = 0.6f;
     }
     if (chaser->slideTimeLeft > 0.0f) {
@@ -3050,19 +3451,23 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
             chaser->slideTimeLeft = 0.0f;
         }
     }
-    // 跳躍物理（與玩家相同重力與梯形積分，地面 Y = 0）。
-    if (chaser->position.y > 0.0f || chaser->verticalVelocity != 0.0f) {
+    // 跳躍物理（與玩家相同重力與梯形積分，著地基準為追逐者腳下 groundY，斜坡上不埋地不懸空）。
+    if (chaser->position.y > chaserGroundY + 0.001f || chaser->verticalVelocity != 0.0f) {
         float vyBefore = chaser->verticalVelocity;
         chaser->verticalVelocity -= 30.0f * dt;
         chaser->position.y += vyBefore * dt - 15.0f * dt * dt;
-        if (chaser->position.y <= 0.0f) {
-            chaser->position.y = 0.0f;
+        if (chaser->position.y <= chaserGroundY + 0.001f) {
+            chaser->position.y = chaserGroundY;
             chaser->verticalVelocity = 0.0f;
         }
     }
+    // 貼坡：著地時跟隨上坡，下坡由重力平滑落下（與玩家相同規則）。
+    if (chaser->verticalVelocity == 0.0f && chaser->position.y < chaserGroundY) {
+        chaser->position.y = chaserGroundY;
+    }
     // 奔跑相位（衝刺節奏快於玩家；滑行／撲抓／滯空時暫停推進）。
     if (chaser->grabTimeLeft <= 0.0f && chaser->slideTimeLeft <= 0.0f &&
-        chaser->position.y <= 0.0f && chaser->verticalVelocity == 0.0f) {
+        chaser->position.y <= chaserGroundY + 0.001f && chaser->verticalVelocity == 0.0f) {
         chaser->runCycle += GetPlayerRunSpeed() * (chaser->runInTimeLeft > 0.0f ? 2.6f : 1.75f) * dt; // 跑入衝刺時步頻同步加速
         while (chaser->runCycle > 6.2831855f) {
             chaser->runCycle -= 6.2831855f;
@@ -3087,11 +3492,16 @@ static void DrawChaserShadow(const ProfessorChaser *chaser)
 {
     static const float layerRadii[4] = {0.56f, 0.47f, 0.39f, 0.32f};
     static const float layerAlphas[4] = {0.03f, 0.08f, 0.16f, 0.26f};
-    float heightScale = ClampFloat(1.0f - chaser->position.y * 0.26f, 0.42f, 1.0f);
+    float groundY = QueryGroundYAt(chaser->position.x, chaser->position.z);
+    float airHeight = chaser->position.y - groundY;
+    if (airHeight < 0.0f) {
+        airHeight = 0.0f;
+    }
+    float heightScale = ClampFloat(1.0f - airHeight * 0.26f, 0.42f, 1.0f);
     float slideK = chaser->slideTimeLeft > 0.0f ? 1.0f : 0.0f;
     int layer;
     rlPushMatrix();
-    rlTranslatef(chaser->position.x - 0.07f, 0.01f, chaser->position.z + 0.09f);
+    rlTranslatef(chaser->position.x - 0.07f, groundY + 0.02f, chaser->position.z + 0.09f);
     rlScalef(LerpFloat(1.0f, 0.8f, slideK), 1.0f, LerpFloat(1.0f, 1.6f, slideK));
     for (layer = 0; layer < 4; layer++) {
         DrawCylinder((Vector3){0.0f, (float)layer * 0.0015f, 0.0f},
@@ -3101,6 +3511,8 @@ static void DrawChaserShadow(const ProfessorChaser *chaser)
     rlPopMatrix();
 }
 
+#undef DrawCapsule // 學生快速膠囊巨集到此為止，教授段落使用下方專用定義
+
 // 教授專用快速膠囊：半徑 <=0.012 的微型膠囊（車縫／髮束／摺痕）改以即時模式圓柱繪製，
 // 避免每幀數千次 DrawCapsule 的網格產製開銷（與教授同跑時流暢度）；
 // 其餘膠囊維持原生 DrawCapsule 平滑外觀。此輔助僅供教授模型段落使用，不影響學生。
@@ -3109,9 +3521,9 @@ static void DrawProfCapsuleCheap(Vector3 startPos, Vector3 endPos, float radius,
     (void)rings;
     (void)slices;
     if (radius <= 0.012f) {
-        DrawCylinderEx(startPos, endPos, radius, radius, 6, color);
+        DrawCylinderEx(startPos, endPos, radius, radius, 6, color); // 經上方巨集走快取圓柱
     } else {
-        DrawCapsule(startPos, endPos, radius, rings, slices, color);
+        DrawCachedCapsule(startPos, endPos, radius, rings, slices, color);
     }
 }
 #define DrawCapsule DrawProfCapsuleCheap
@@ -3134,7 +3546,8 @@ static void DrawProfessorChaserModel(const ProfessorChaser *chaser)
     const Color eyeBlack = {18, 18, 20, 255};
     float run = chaser->runCycle;
     float swing = sinf(run);
-    bool airborne = chaser->position.y > 0.0f || chaser->verticalVelocity > 0.0f;
+    bool airborne = chaser->position.y > QueryGroundYAt(chaser->position.x, chaser->position.z) + 0.001f ||
+                    chaser->verticalVelocity > 0.0f;
     bool duck = chaser->slideTimeLeft > 0.0f;
     bool grab = chaser->grabTimeLeft > 0.0f;
     float pelvisH = 0.96f;
@@ -3178,6 +3591,7 @@ static void DrawProfessorChaserModel(const ProfessorChaser *chaser)
     }
     rlPushMatrix();
     rlTranslatef(chaser->position.x, chaser->position.y, chaser->position.z);
+    rlRotatef(-chaser->slopePitchDeg, 1.0f, 0.0f, 0.0f); // 斜坡傾斜（上坡前傾、下坡後收）
     // 骨盆 Root。
     rlPushMatrix();
     rlTranslatef(0.0f, pelvisH, 0.0f);
@@ -4062,12 +4476,18 @@ static void DrawProfessorChaserModel(const ProfessorChaser *chaser)
 }
 
 #undef DrawCapsule
+#undef DrawSphere
+#undef DrawSphereEx
+#undef DrawCylinderEx
+#undef DrawCylinder // 快取巨集到此為止，後續程式碼恢復原生 API
 
 void DrawProfessorChaser(const ProfessorChaser *chaser)
 {
     if (chaser == NULL || !chaser->started || !chaser->visible) {
         return;
     }
+    primStream = 1;
+    primIndex[1] = 0; // 追逐者烘焙快取依呼叫序索引（與學生各自獨立、互不污染）
     DrawChaserShadow(chaser);
     DrawProfessorChaserModel(chaser);
 }

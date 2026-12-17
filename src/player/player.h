@@ -46,7 +46,8 @@ float GetPlayerRunSpeed(void);
 // 以純 C99 + raylib 基本幾何（不讀取任何外部模型檔案）建立階層骨架的師大男學生：
 // 骨盆 Root -> 胸腔 Spine -> 頸／頭、肩 -> 肘 -> 手；骨盆 -> 髖 -> 膝 -> 踝，
 // 每關節以 rlPushMatrix／rlPopMatrix 建立父子矩陣，膠囊與關節球保證彎曲不破洞，
-// 站姿總高約 1.75 公尺、腳底踩在 Y = 0.0f；以成人解剖比例為基準塑形：
+// 站姿總高約 1.75 公尺、著地時腳底貼合地面高度 groundY（斜坡隨坡面起伏起落，
+// 以 SetPlayerGroundHeightQuery 查詢、未設定回退 0.0f）；以成人解剖比例為基準塑形：
 // 約 7.5 頭身鏈長（頭高約 0.235 公尺、骨盆直立約 0.98），肩寬 ±0.215、髖距 ±0.105；
 // 穿著為極深咖啡色短髮、白色長袖T恤（藍灰領口／袖口飾邊，配色簡潔不花俏）、
 // 藍色牛仔長褲與白色運動鞋（布鞋底整體灰色）；
@@ -58,8 +59,18 @@ float GetPlayerRunSpeed(void);
 // 動作切換（奔跑／跳躍／急墜／滑行／落地／起身）由全關節指數平滑銜接
 // （約 0.12 秒達 95% 目標值），絕無一幀瞬移站直；保留三跑道切換（含空中換道）、
 // 換道側傾、起跳蓄力／彈性拉伸／落地擠壓，以及正下方地面（Y = 0.01）
-// 隨高度與動作變形的四層柔邊接地陰影（跳高縮小變淡、滑行拉長加深、換道微幅偏移）。
+// 隨離地高度（y - groundY）與動作變形的四層柔邊接地陰影，繪於 groundY + 0.02f
+// （跳高縮小變淡、滑行拉長加深、換道微幅偏移，在斜坡上亦貼地不閃爍）。
 void DrawPlayer(const Player *player);
+
+// ---- 地面（斜坡）高度查詢介面（由 main 接線，查不到時回退 0.0f）----
+// 回呼以 (x, viewZ) 查詢：viewZ 為玩家目前的世界 Z（玩家固定 0、追逐者在後方正值，
+// 里程換算由 main 依 game->distance 負責），回傳該 (x, viewZ) 處地面高度。
+// 未設定回呼（舊入口／測試）時一律回傳 0.0f，行為與舊版地面 Y = 0 完全相同。
+typedef float (*PlayerGroundHeightQuery)(float x, float viewZ);
+void SetPlayerGroundHeightQuery(PlayerGroundHeightQuery query);
+// 以目前已設定的回呼查詢地面高度（無回呼時 0.0f），供 main 相機隨坡跟隨與偵錯使用。
+float GetPlayerGroundHeight(float x, float viewZ);
 
 // 依目前位置與大小即時計算碰撞盒，不快取結果，
 // 因此角色移動、跳躍或滑行後呼叫都會得到更新後的 BoundingBox。
@@ -107,10 +118,14 @@ void ResetPlayerHit(Player *player);
 // 若要連位置一併重置，請改呼叫 InitPlayer。
 void ResetPlayerAnimation(Player *player);
 
-// ---- 六種道具（優先讀取組員 gameplay 的 GetGameplayItemStats 統計，特效以其剩餘時間為主、本地計時為備援）----
+// ---- 六種道具（優先讀取組員 gameplay 的 GetGameplayItemStats 統計；3D 特效去重：組員
+// DrawGameplay（磁鐵波紋／速度線／考卷星光／通行證六角罩＋碎裂／獎學金噴發）與
+// DrawStudentIdShield（學生證藍盾，須由 main 在 DrawPlayer 後呼叫）為正式特效來源時，
+// 本模組只在本地計時備援（組員剩餘為 0）時畫同類備援特效，避免雙重疊加；角色動作反應
+// （免疫彈開回穩、通行證受震後仰、能量加速跨步前傾、獎學金輕快躍動）則恆由本模組負責）----
 //整合方式（供隊長／組員串接）：
 //  正式入口 GameplayProcessRun 已結算拾取／抵擋／吸金／計分，本模組查詢自動同步其狀態；
-//  若主程式仍走舊入口，可用 ApplyPlayerPowerUp 直接驅動玩家端特效與保護。
+//  若主程式仍走舊入口，可用 ApplyPlayerPowerUp 直接驅動玩家端備援特效與保護。
 //  碰撞發生時維持呼叫 TriggerPlayerHit（學生證免疫優先、不消耗次數；通行證次之、消耗 1 次並碎裂）；
 //  獎學金噴發由 ApplyPlayerPowerUp(SCHOLARSHIP) 或主程式於拾取時呼叫觸發；
 //  暫停時 main 不呼叫 UpdatePlayer，全部道具特效自動凍結；死亡／重開呼叫 InitPlayer 清除。
@@ -161,6 +176,7 @@ typedef struct {
     float slideTimeLeft;       // 低頭閃避剩餘時間
     float grabTimeLeft;        // 撲抓動作剩餘時間
     float runInTimeLeft;       // 畫面外跑入剩餘時間（>0 時追逐者從玩家後方遠處跑近，到達才撲抓）
+    float slopePitchDeg;       // 斜坡傾斜反應（平滑後坡度角：上坡正、下坡負，繪製時套用小幅傾斜）
     float retreatSpeed;        // 無緊追時退後加速值
     bool started;              // 是否已生成（首次 Update 時出現在玩家後方 +1.25）
     bool active;               // 追逐流程是否進行中
