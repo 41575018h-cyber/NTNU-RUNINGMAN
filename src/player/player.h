@@ -76,6 +76,8 @@ typedef float (*PlayerGroundHeightQuery)(float x, float viewZ);
 void SetPlayerGroundHeightQuery(PlayerGroundHeightQuery query);
 // 以目前已設定的回呼查詢地面高度（無回呼時 0.0f），供 main 相機隨坡跟隨與偵錯使用。
 float GetPlayerGroundHeight(float x, float viewZ);
+// Gameplay 在跑酷步驟驗證成功後取走一次，與一般障礙共用通行證結算。
+bool TakePlayerRampPassHit(void);
 
 // 依目前位置與大小即時計算碰撞盒，不快取結果，
 // 因此角色移動、跳躍或滑行後呼叫都會得到更新後的 BoundingBox。

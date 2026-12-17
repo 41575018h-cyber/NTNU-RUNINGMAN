@@ -30,9 +30,6 @@ static bool gCampusInitialized = false;
 static CampusElevatedRamp gElevatedRamps[CAMPUS_MAX_ELEVATED_RAMP_SEGMENTS];
 static int gElevatedRampCount = 0;
 
-static Texture2D confuciusTexture = { 0 };
-static bool confuciusLoaded = false;
-
 static bool gSignTexturesLoaded = false;
 static Texture2D gTexNtnuGateSign = { 0 };
 static Texture2D gTexAuditoriumSign = { 0 };
@@ -347,37 +344,7 @@ static Texture2D CreateBuildingNameSignTexture(Font font, const char *name) {
     );
 }
 
-void InitConfucius(void) {
-    if (confuciusLoaded) return;
-    if (!IsWindowReady()) return;
-
-    confuciusTexture = LoadTexture("assets/campus/confucius_statue.png");
-    SetTextureFilter(confuciusTexture, TEXTURE_FILTER_BILINEAR);
-    confuciusLoaded = true;
-}
-
-void DrawConfucius(Camera3D camera, Vector3 position) {
-    if (!confuciusLoaded && IsWindowReady()) {
-        InitConfucius();
-    }
-    if (confuciusTexture.id == 0) return;
-
-    DrawBillboard(camera, confuciusTexture, position, 7.8f, WHITE);
-}
-
-void UnloadConfucius(void) {
-    if (!confuciusLoaded) return;
-    if (confuciusTexture.id != 0) {
-        UnloadTexture(confuciusTexture);
-        confuciusTexture.id = 0;
-    }
-    confuciusLoaded = false;
-}
-
 static void EnsureCampusSignTextures(void) {
-    if (!confuciusLoaded && IsWindowReady()) {
-        InitConfucius();
-    }
     if (gSignTexturesLoaded) return;
     if (!IsWindowReady()) return;
 
@@ -422,7 +389,6 @@ static void EnsureCampusSignTextures(void) {
 }
 
 void UnloadCampusTextures(void) {
-    UnloadConfucius();
     if (!gSignTexturesLoaded) return;
     for (int lm = 0; lm < CAMPUS_LANDMARK_COUNT; lm++) {
         if (gTexBuildingNameSigns[lm].id != 0) {
@@ -972,11 +938,6 @@ static void CampusRegisterLandmarkFootprints(CampusLandmarkType lm, int variant,
             break;
         case CAMPUS_LANDMARK_TRACK_FIELD:
             CampusAddFootprint(9.1f, 17.9f, zFront - 34.6f, zFront - 13.4f);
-            if (variant % 3 == 0) {
-                // 孔子像（x = ±13.4, z = zFront - 6），避免圍牆欄杆穿過雕像
-                float statueX = ((variant / 3) % 2 == 0) ? 13.4f : -13.4f;
-                CampusAddFootprint(statueX - 2.0f, statueX + 2.0f, zFront - 8.2f, zFront - 3.8f);
-            }
             break;
         case CAMPUS_LANDMARK_MAIN_LIBRARY:
             // 總圖書館（cx -14, w 10, d 15, z = zFront - 22）
@@ -1865,22 +1826,6 @@ static void DrawLandmarkNameSign(CampusLandmarkType landmark, float zFront) {
 
     DrawTexturedSignQuadColored(tex, (Vector3){ x, 2.34f, z + 0.125f },
                                 2.36f, 0.59f, BlendFogColor(WHITE, fogFactor));
-}
-
-static void DrawConfuciusStatueAt(const CampusSystem *campus, float cx, float zPos) {
-    (void)campus;
-
-    FlushCubeBatch();   // 雕像使用帶透明通道的貼圖看板，要先送出前面排隊的方塊
-    DrawGroundShadowDisc(cx, zPos, 2.3f);
-
-    Camera3D cam = { 0 };
-    cam.position = (Vector3){ 0.0f, 4.6f, 10.5f };
-    cam.target = (Vector3){ 0.0f, 2.2f, -24.0f };
-    cam.up = (Vector3){ 0.0f, 1.0f, 0.0f };
-    cam.fovy = 52.0f;
-    cam.projection = CAMERA_PERSPECTIVE;
-
-    DrawConfucius(cam, (Vector3){ cx, 3.95f, zPos });
 }
 
 static void DrawCampusGate(const CampusSystem *campus, float zPos, float distance) {
@@ -3184,10 +3129,6 @@ void DrawCampusWithSystem(const CampusSystem *campus, float distance) {
                 break;
             case CAMPUS_LANDMARK_TRACK_FIELD:
                 DrawTrackField(zFront - 24.0f);
-                if (variant % 3 == 0) {
-                    float statueX = ((variant / 3) % 2 == 0) ? 13.4f : -13.4f;
-                    DrawConfuciusStatueAt(campus, statueX, zFront - 6.0f);
-                }
                 break;
             case CAMPUS_LANDMARK_MAIN_LIBRARY:
                 DrawMainLibrary(campus, zFront - 22.0f);
