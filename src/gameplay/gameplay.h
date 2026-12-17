@@ -17,6 +17,7 @@ void ResetGameplay(Game *game);
 // 舊入口：輸入無效或非跑酷狀態時中斷金幣移動歷史，不推進玩法。
 void UpdateGameplay(Game *game, float dt);
 // InitWindow 後從專案根目錄分別載入一次；跨局共用，CloseWindow 前釋放。
+// 學生證優先載入 GLB 與塑膠反光著色器，模型不可用時改用原始 PNG 與程式化卡片。
 bool LoadStudentIdTextures(void);
 void UnloadStudentIdTextures(void);
 bool LoadCampusPassTextures(void);

@@ -1,4 +1,5 @@
 #include "gameplay.h"
+#include "render/legacy.h"
 #include "rlgl.h"
 #include "raymath.h"
 #include <limits.h>
@@ -11,7 +12,7 @@
 #define SPEED_STEP 1.0f
 #define MAX_SPEED 16.0f
 
-#define MAX_COINS 128
+#define MAX_COINS GP_COINS
 #define COIN_START 12.0f
 #define COIN_SPACING 3.0f
 #define COIN_LOOKAHEAD 120.0f
@@ -384,6 +385,8 @@ static BoundingBox CoinBounds(const Coin *coin)
 
 // 貼圖屬於視窗，不能跟著每局 GameplayState 一起清空。
 static Texture2D cardFront, cardBack;
+static Model studentCard;
+static Shader cardFinish;
 static Texture2D passFace, passStrap;
 
 void UnloadCampusPassTextures(void)
@@ -451,8 +454,100 @@ static Texture2D LoadCardFace(const char *path, int labelX, int labelY)
     return texture;
 }
 
+// GLB 內嵌兩張獨立卡面；raylib 的 UnloadModel 只釋放網格和材質表。
+static void FreeStudentCard(void)
+{
+    for (int i = 0; i < studentCard.materialCount; i++) {
+        MaterialMap *maps = studentCard.materials[i].maps;
+        if (!maps) continue;
+        Texture2D tex = maps[MATERIAL_MAP_ALBEDO].texture;
+        if (tex.id && tex.id != rlGetTextureIdDefault()) UnloadTexture(tex);
+    }
+    if (studentCard.meshes || studentCard.materials) UnloadModel(studentCard);
+    if (cardFinish.id && cardFinish.id != rlGetShaderIdDefault()) UnloadShader(cardFinish);
+    studentCard = (Model){0};
+    cardFinish = (Shader){0};
+}
+
+// raylib 6.2：兩階段只有一段編譯成功時，成對載入不會刪除成功的那段。
+// 自行持有兩段，連結成功或失敗都歸還；位置表只在連結成功後建立。
+Shader GameplayLoadShader(const char *vs,const char *fs)
+{
+    Shader s={0};
+    if(!FileExists(fs) || (vs && !FileExists(vs))) return s;
+    if(!vs){
+        s=LoadShader(NULL,fs);
+        if(IsShaderValid(s) && s.id!=rlGetShaderIdDefault()) return s;
+        if(s.locs && s.locs!=rlGetShaderLocsDefault()) MemFree(s.locs);
+        return (Shader){0};
+    }
+    char *v=LoadFileText(vs),*f=LoadFileText(fs);
+    unsigned vertex=v?rlLoadShader(v,RL_VERTEX_SHADER):0;
+    unsigned fragment=f?rlLoadShader(f,RL_FRAGMENT_SHADER):0;
+    if(v) UnloadFileText(v);
+    if(f) UnloadFileText(f);
+    if(vertex && fragment) s.id=rlLoadShaderProgramEx(vertex,fragment);
+    if(vertex) rlUnloadShader(vertex);
+    if(fragment) rlUnloadShader(fragment);
+    if(!s.id) return s;
+    s.locs=MemAlloc(RL_MAX_SHADER_LOCATIONS*sizeof(int));
+    if(!s.locs){
+        rlUnloadShaderProgram(s.id);
+        return (Shader){0};
+    }
+    for(int i=0;i<RL_MAX_SHADER_LOCATIONS;i++) s.locs[i]=-1;
+    s.locs[SHADER_LOC_VERTEX_POSITION]=GetShaderLocationAttrib(s,"vertexPosition");
+    s.locs[SHADER_LOC_VERTEX_NORMAL]=GetShaderLocationAttrib(s,"vertexNormal");
+    s.locs[SHADER_LOC_VERTEX_TEXCOORD01]=GetShaderLocationAttrib(s,"vertexTexCoord");
+    s.locs[SHADER_LOC_MATRIX_MVP]=GetShaderLocation(s,"mvp");
+    s.locs[SHADER_LOC_MATRIX_MODEL]=GetShaderLocation(s,"matModel");
+    s.locs[SHADER_LOC_MATRIX_VIEW]=GetShaderLocation(s,"matView");
+    s.locs[SHADER_LOC_COLOR_DIFFUSE]=GetShaderLocation(s,"colDiffuse");
+    s.locs[SHADER_LOC_MAP_ALBEDO]=GetShaderLocation(s,"texture0");
+    return s;
+}
+
+static bool LoadStudentCard(void)
+{
+    const char *path = "assets/gameplay/models/student_id.glb";
+    if (!FileExists(path)) return false;
+    studentCard = LoadModel(path);
+    if (!IsModelValid(studentCard) || studentCard.meshCount != 3) return false;
+
+    int prints = 0;
+    for (int i = 0; i < studentCard.meshCount; i++) {
+        int index = studentCard.meshMaterial[i];
+        Mesh mesh = studentCard.meshes[i];
+        if (index < 0 || index >= studentCard.materialCount || !mesh.normals || !mesh.texcoords)
+            return false;
+        MaterialMap *maps = studentCard.materials[index].maps;
+        if (!maps) return false;
+        Texture2D *tex = &maps[MATERIAL_MAP_ALBEDO].texture;
+        if (!tex->id || tex->id == rlGetTextureIdDefault()) continue;
+        if (!IsTextureValid(*tex)) return false;
+        GenTextureMipmaps(tex);
+        SetTextureFilter(*tex, TEXTURE_FILTER_TRILINEAR);
+        SetTextureWrap(*tex, TEXTURE_WRAP_CLAMP);
+        prints++;
+    }
+    if (prints != 2) return false;
+
+    // 反光著色器不可用時，仍可用預設著色器顯示雙面貼圖。
+    const char *vs = "assets/gameplay/models/student_id.vs";
+    const char *fs = "assets/gameplay/models/student_id.fs";
+    if (FileExists(vs) && FileExists(fs)) {
+        cardFinish = GameplayLoadShader(vs, fs);
+        if (IsShaderValid(cardFinish) && cardFinish.id != rlGetShaderIdDefault()) {
+            for (int i = 0; i < studentCard.materialCount; i++)
+                studentCard.materials[i].shader = cardFinish;
+        }
+    }
+    return true;
+}
+
 void UnloadStudentIdTextures(void)
 {
+    FreeStudentCard();
     if (cardFront.id) UnloadTexture(cardFront);
     if (cardBack.id) UnloadTexture(cardBack);
     cardFront = cardBack = (Texture2D){0};
@@ -460,8 +555,10 @@ void UnloadStudentIdTextures(void)
 
 bool LoadStudentIdTextures(void)
 {
-    if (cardFront.id && cardBack.id) return true;
+    if (studentCard.meshCount || (cardFront.id && cardBack.id)) return true;
     if (!IsWindowReady()) return false;
+    if (LoadStudentCard()) return true;
+    FreeStudentCard();
     cardFront = LoadCardFace("assets/gameplay/powerups/student_id_front.png", 1140, 52);
     cardBack = LoadCardFace("assets/gameplay/powerups/student_id_back.png", 1110, 776);
     if (cardFront.id && cardBack.id) return true;
@@ -554,6 +651,11 @@ static void BeginFloatingItem(float x, float z, GameplayItemType type)
 static void DrawStudentId(float x, float z)
 {
     BeginFloatingItem(x, z, ITEM_STUDENT_ID);
+    if (studentCard.meshCount) {
+        DrawModel(studentCard, Vector3Zero(), 1, WHITE);
+        rlPopMatrix();
+        return;
+    }
     rlBegin(RL_QUADS);
     rlColor4ub(128, 175, 220, 255);
     for (int i = 0; i < CARD_POINTS; i++) {
@@ -1120,13 +1222,9 @@ static void DrawPerfectExam(float x, float z)
     DrawExamStars((Vector3){x,y,z},false);
 }
 
-static void DrawExamEffects(void)
+static void DrawExamLabel(Vector3 p,float pulse)
 {
-    if (gameplay.remaining[ITEM_PERFECT_EXAM] <= 0) return;
-    DrawExamStars(gameplay.effectCenter,true);
     // ×2 放在角色右上方，避開中央跑道與護盾；深色外框讓亮背景也能辨讀。
-    Vector3 p = gameplay.effectCenter;
-    float pulse = sinf((float)gameplay.itemTime*PI*2);
     rlPushMatrix();
     rlTranslatef(p.x+.88f,p.y+.93f+.06f*pulse,p.z+.18f);
     rlRotatef(8,0,0,1);
@@ -1149,6 +1247,13 @@ static void DrawExamEffects(void)
 }
 
 // 從扣環向上彎至掛繩頂點，左右兩股在頂端接合，前後略有起伏。
+static void DrawExamEffects(void)
+{
+    if (gameplay.remaining[ITEM_PERFECT_EXAM] <= 0) return;
+    DrawExamStars(gameplay.effectCenter,true);
+    DrawExamLabel(gameplay.effectCenter,sinf((float)gameplay.itemTime*PI*2));
+}
+
 static Vector3 StrapPath(float t, float side)
 {
     float u = 1-t;
@@ -1702,6 +1807,52 @@ static void DrawScholarshipEffects(void)
     rlEnableDepthMask();
 }
 
+Model GameplayCard(void) { return studentCard; }
+
+void GameplayFallback(GPItem item)
+{
+    float x=item.position.x,z=item.position.z;
+    switch(item.type){
+        case ITEM_STUDENT_ID: DrawStudentId(x,z); break;
+        case ITEM_CREDIT_MAGNET: DrawCreditMagnet(x,z); break;
+        case ITEM_ENERGY_DRINK: DrawEnergyDrink(x,z); break;
+        case ITEM_PERFECT_EXAM: DrawPerfectExam(x,z); break;
+        case ITEM_CAMPUS_PASS: DrawCampusPass(x,z); break;
+        case ITEM_SCHOLARSHIP: DrawScholarship(x,z); break;
+        default: break;
+    }
+}
+
+void GameplayLabels(Vector3 center,bool exam,float prize)
+{
+    if(exam) DrawExamLabel(center,0);
+    if(prize>0) DrawPrizeLabel(center,1-prize);
+}
+
+void GameplaySnapshot(const Game *game,GPFrame *out)
+{
+    *out=(GPFrame){.pickupAge=-1,.hitAge=-1};
+    if(!game || game->state==GAME_MENU) return;
+    out->center=gameplay.effectCenter;
+    out->time=(float)gameplay.itemTime;
+    out->coinSpin=(float)(gameplay.coinSpinTime/COIN_SPIN_PERIOD)*360;
+    out->flash=(float)gameplay.passFlash;
+    out->prize=(float)(gameplay.scholarshipFx/SCHOLARSHIP_SECONDS);
+    for(int i=0;i<ITEM_TYPE_COUNT;i++) out->active[i]=gameplay.remaining[i]>0;
+    for(int i=0;i<gameplay.itemCount;i++){
+        GameplayItem item=gameplay.items[i];
+        out->items[out->count++]=(GPItem){item.type,{LaneX(item.lane),ITEM_HEIGHT,game->distance-item.distance}};
+    }
+    for(int i=0;i<MAX_COINS;i++){
+        Coin c=gameplay.coins[i];
+        if(c.active) out->coins[out->coinCount++]=(Vector3){LaneX(c.lane),COIN_HEIGHT,game->distance-c.distance};
+    }
+    for(int i=0;i<gameplay.flightCount;i++){
+        CoinFlight f=gameplay.flights[i];
+        out->flights[out->flightCount++]=FlightPoint(f.origin,(float)(f.age/COIN_FLIGHT_SECONDS));
+    }
+}
+
 void DrawGameplay(const Game *game)
 {
     if (!game || game->state == GAME_MENU || !ValidDistance(game->distance)) return;
@@ -1728,7 +1879,8 @@ void DrawGameplay(const Game *game)
     for (int i = 0; i < gameplay.itemCount; i++) {
         GameplayItem item = gameplay.items[i];
         float x = LaneX(item.lane), z = game->distance - item.distance;
-        if (item.type == ITEM_STUDENT_ID && cardFront.id && cardBack.id) DrawStudentId(x,z);
+        if (item.type == ITEM_STUDENT_ID && (studentCard.meshCount || (cardFront.id && cardBack.id)))
+            DrawStudentId(x,z);
         if (item.type == ITEM_CREDIT_MAGNET) DrawCreditMagnet(x,z);
         if (item.type == ITEM_ENERGY_DRINK) DrawEnergyDrink(x,z);
         if (item.type == ITEM_PERFECT_EXAM) DrawPerfectExam(x,z);
