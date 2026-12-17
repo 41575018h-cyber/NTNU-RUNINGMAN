@@ -1,4 +1,5 @@
 #include "gameplay.h"
+#include "player/player.h" // 碰撞分類與危機/保護查詢（輕擦不直接判死）
 #include "render/legacy.h"
 #include "rlgl.h"
 #include "raymath.h"
@@ -2048,15 +2049,41 @@ GameplayFrameResult GameplayProcessFrame(Game *game, float dt, const GameplayMot
     gameplay.previousCoinMotion.valid = false;
     result.processed = true;
     result.obstacle = first;
-    result.coinsCollected = ProcessCoinEvents(motion, first.hit ? &deathTime : NULL);
-    if (first.hit) {
-        game->distance = first.hitDistance;
-        UpdateGameplay(game, (float)(dt * deathTime));
-        GameplayGameOver(game);
-        result.gameOverTriggered = true;
-    } else {
-        GenerateCoinsAhead(game->distance, obstacles, obstacleCount, knownThrough);
-        UpdateGameplay(game, dt);
+    {
+        // 碰撞分類（《地鐵跑酷》式）：狠撞才結算死亡；輕擦/受保護抵擋改走危機，不直接判死。
+        bool fatal = false;
+        bool stumble = false;
+        if (first.hit) {
+            const BoundingBox *hitBox = (first.obstacleIndex >= 0 && first.obstacleIndex < obstacleCount)
+                ? &obstacles[first.obstacleIndex] : NULL;
+            PlayerHitClass cls = hitBox
+                ? PlayerClassifyObstacleHit(&game->player, hitBox, &motion->previousPlayerBox)
+                : PLAYER_HIT_FATAL;
+            bool prot = IsPlayerInvincible(&game->player) || GetPlayerPassCharges(&game->player) > 0;
+            if (prot) {
+                stumble = true; // 學生證免疫/通行證抵擋：不死（main 呼叫 PlayerTriggerStumbleDanger 處理抵擋反應）
+            } else if (cls == PLAYER_HIT_LIGHT && PlayerIsInScrapeGrace(&game->player)) {
+                stumble = false; // 同障礙物脫離寬限內：不重複觸發也不判死
+                fatal = false;
+            } else if (cls == PLAYER_HIT_LIGHT && !IsPlayerInDanger(&game->player) &&
+                       !PlayerIsChaserOnScreen(&game->player)) {
+                stumble = true; // 追逐者不在畫面中的首次輕擦：進入危機（main 呼叫 PlayerTriggerStumbleDanger）；
+                                // 追逐者已在畫面中時輕擦直接走下方致命路徑（一次被抓，不必兩次）
+            } else {
+                fatal = true; // 狠撞或危機中再次碰撞：結算死亡（main 呼叫 TriggerPlayerHit 呈現撲抓/跌倒）
+            }
+        }
+        result.stumbleTriggered = stumble;
+        result.coinsCollected = ProcessCoinEvents(motion, fatal ? &deathTime : NULL);
+        if (fatal) {
+            game->distance = first.hitDistance;
+            UpdateGameplay(game, (float)(dt * deathTime));
+            GameplayGameOver(game);
+            result.gameOverTriggered = true;
+        } else {
+            GenerateCoinsAhead(game->distance, obstacles, obstacleCount, knownThrough);
+            UpdateGameplay(game, dt);
+        }
     }
     return result;
 }

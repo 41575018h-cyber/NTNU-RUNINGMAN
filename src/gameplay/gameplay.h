@@ -70,6 +70,7 @@ typedef struct {
 typedef struct {
     bool processed;
     bool gameOverTriggered;
+    bool stumbleTriggered; // 輕擦/受保護抵擋（不死亡）：呼叫端應呼叫 PlayerTriggerStumbleDanger
     int coinsCollected;
     GameplayObstacleHit obstacle;
 } GameplayFrameResult;

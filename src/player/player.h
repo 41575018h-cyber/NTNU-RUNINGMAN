@@ -175,7 +175,9 @@ typedef struct {
     float chaseDistance;       // 緊追目標距離（開局 +0.82（0.75~0.90）；絆倒/K 重追 +0.80）
     float slideTimeLeft;       // 低頭閃避剩餘時間
     float grabTimeLeft;        // 撲抓動作剩餘時間
-    float runInTimeLeft;       // 畫面外跑入剩餘時間（>0 時追逐者從玩家後方遠處跑近，到達才撲抓）
+    float runInTimeLeft;       // 畫面外跑入剩餘時間（>0 時追逐者從玩家後方遠處跑近）
+    bool runInCatch;           // 跑入到達行為：true 撲抓並設定 IsPlayerCaught；false 僅進入緊追（危機召回）
+    float groundY;             // 最近一次合法接受的地面高度（違法側牆/正面牆不更新，見斜坡規則）
     float slopePitchDeg;       // 斜坡傾斜反應（平滑後坡度角：上坡正、下坡負，繪製時套用小幅傾斜）
     float retreatSpeed;        // 無緊追時退後加速值
     bool started;              // 是否已生成（首次 Update 時出現在玩家後方 +1.25）
@@ -206,5 +208,42 @@ void SetProfessorAutoChaseEnabled(bool enabled);
 void PlayerTriggerStumble(Player *player);
 // 追逐者已撲抓玩家（gameplay／main 據此切換 GAME_OVER）。
 bool IsPlayerCaught(const Player *player);
+
+// ---- 危機狀態（Danger / Stumble，《地鐵跑酷》式：輕擦不死、危機中再碰才被抓）----
+// 保護優先序：學生證免疫（完全不進入危機）＞ 校園通行證（抵擋一次並碎裂，不死也不被抓）。
+typedef enum {
+    PLAYER_HIT_LIGHT = 0, // 輕擦：進入危機（換道側擦／跳躍擦頂／穿透比 <=55% 的邊緣），不直接死亡
+    PLAYER_HIT_FATAL      // 狠撞：正面深撞實心物、斜坡側壁以外的正面高牆，直接死亡判定
+} PlayerHitClass;
+
+// 依目前玩家盒與障礙盒分類本次碰撞（供 gameplay／main 在結算前查詢，避免輕擦被直接判死）：
+// 狠撞 = 穩定同跑道無跳/滑正面深撞（X 穿透寬度 > 障礙寬度 55%）且非跳躍擦頂；其餘為輕擦。
+// previousBox 可為 NULL（無法判定換道中時僅以目前位置與目標跑道偏差判斷）。
+PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *obstacleBox,
+                                         const BoundingBox *previousBox);
+// 輕擦通知：無保護時進入危機 5.5 秒（踉蹌視覺不鎖操作、教授由畫面外跑入緊追、紅色暗角脈衝）；
+// 危機中再次輕擦 → 撲抓並判定致命（WasPlayerFatalHit 供 main 補結算）；有保護時僅抵擋不入危機。
+// 斜坡側壁擦撞與鍵盤 K 測試亦走此入口。
+void PlayerTriggerStumbleDanger(Player *player);
+// 目前是否處於危機狀態（dangerTimer > 0 且教授緊追流程中）。
+bool IsPlayerInDanger(const Player *player);
+// 追逐者目前是否在畫面中（已生成、可見且位於玩家後方 6 公尺內）：
+// 在畫面中時任何輕擦都直接被抓（不需兩次）；不在畫面中時輕擦才進入危機並由她跑入。
+bool PlayerIsChaserOnScreen(const Player *player);
+// 危機剩餘秒數（0 表示非危機）。
+float GetPlayerDangerTimeLeft(const Player *player);
+// 進入危機瞬間的相機微晃偏移（世界單位，振幅約 ±0.07／0.10 公尺、約 0.5 秒衰減至 0；非危機回傳零向量）。
+// main 依此同時偏移 camera.position 與 camera.target（僅位置平移，不改視角、不干擾操作）。
+Vector2 PlayerGetDangerShakeOffset(const Player *player);
+// 輕擦後短暫脫離寬限中（gameplay 據此避免同一個障礙物連續幀重複觸發）。
+bool PlayerIsInScrapeGrace(const Player *player);
+// 本幀是否發生玩家端判定的致命撞擊（正面牆／危機二次失誤），供 main 在 gameplay 未結算時補 GameOver。
+bool WasPlayerFatalHit(const Player *player);
+
+// 紅色受傷暗角（純 2D 視覺，不影響操作）：256x256 徑向漸層只生成一次，PlayerUnload 時釋放。
+// 應於 EndMode3D() 之後、DrawUI() 之前呼叫（UI 文字在上層不被遮擋）；暫停時依凍結的剩餘時間定格。
+void PlayerDrawDangerOverlay(const Player *player);
+// 釋放紅色暗角貼圖等本模組 GPU 資源（CloseWindow 前呼叫一次）。
+void PlayerUnload(void);
 
 #endif

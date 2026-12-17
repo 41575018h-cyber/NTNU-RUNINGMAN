@@ -113,6 +113,9 @@ static PlayerRigPose currentRigPose;
 static bool rigPoseValid = false;
 // 前置宣告：實作在繪圖區段（需要配色函式），由 UpdatePlayer 每幀呼叫。
 static void UpdateRigPoseSmoothing(const Player *player, float dt);
+// 致命跌倒起手（實作在碰撞反應區段，UpdatePlayer 斜坡正面牆判定需先引用）。
+static void StartFatalFall(Player *player);
+static void StartDangerCaught(Player *player);
 // 垂直速度、滑行剩餘時間、奔跑動畫週期、碰撞反應剩餘時間、
 // 目前奔跑動畫速度與換道側傾角（弧度，正值表示上半身向右 +X 傾）。
 // Player 結構（由隊長維護的 game.h 定義）沒有存放這些數值的欄位，
@@ -144,6 +147,7 @@ static bool stumbleChasePending = false;   // PlayerTriggerStumble 待處理的�
 static bool caughtPending = false;         // PlayerTriggerStumble 待處理的撲抓請求
 static bool playerCaught = false;          // 教授已撲抓玩家（主程式據此 Game Over）
 static bool lastChaserNear = false;        // 教授目前是否緊追中（最近一次 UpdateProfessorChaser 結果）
+static bool lastChaserOnScreen = false;    // 追逐者目前是否在畫面中（已生成、可見且在玩家後方 6 公尺內）
 // 內建自動追逐教授：由 UpdatePlayer／DrawPlayer 直接驅動（main 無需額外呼叫即會執行）。
 static ProfessorChaser autoChaser;
 static bool autoChaseEnabled = true;
@@ -160,6 +164,20 @@ static bool playerIdleMenu = false;   // 目前是否處於主選單待機（由
 static float idleAnimTime = 0.0f;      // 選單呼吸相位（僅 GAME_MENU 推進，暫停凍結）
 static float bumpTimeLeft = 0.0f;      // 學生證免疫擋撞後的彈開回穩反應剩餘時間
 static float recoilTimeLeft = 0.0f;    // 通行證擋下撞擊的受震後仰反應剩餘時間
+// 危機狀態（Danger）：首次輕擦進入 5.5 秒，期間再碰任何障礙即被撲抓；暫停凍結（不經 UpdatePlayer）。
+static float dangerTimeLeft = 0.0f;
+static float dangerAge = 0.0f;         // 距危機觸發秒數（紅暗角透明度曲線相位）
+static float staggerTimeLeft = 0.0f;   // 踉蹌視覺反應剩餘（不影響操作輸入）
+static float scrapeGraceTimeLeft = 0.0f; // 輕擦脫離寬限（同障礙物不連續重複觸發）
+static float wallGraceTimeLeft = 0.0f; // 通行證擋下正面牆後的暫時寬限（避免下一幀同面牆連續判死）
+static bool fatalHitEvent = false;     // 本幀玩家端致命撞擊事件（下一幀 UpdatePlayer 清除）
+static float prevFrameX = 0.0f;        // 上一幀開始時的 X（側壁/換道擦撞彈回原 X 用）
+// 紅色暗角貼圖（只生成一次，PlayerUnload 釋放）。
+static Texture2D dangerVignetteTex = {0};
+static bool dangerTexReady = false;
+static bool dangerTexFailed = false;
+// 斜坡合法抬升門檻：單幀可合法跨越的地面高度差（公尺）。
+#define PLAYER_MAX_STEP_UP 0.32f
 
 // 把數值限制在 [minValue, maxValue] 之間（速度、側傾與擺幅共用）。
 static float ClampFloat(float value, float minValue, float maxValue)
@@ -239,11 +257,18 @@ static void ClearPowerUpsInternal(void)
     shatterTimeLeft = 0.0f;
     bumpTimeLeft = 0.0f;
     recoilTimeLeft = 0.0f;
+    dangerTimeLeft = 0.0f; // 死亡／重開立即清除危機與紅暗角
+    dangerAge = 0.0f;
+    staggerTimeLeft = 0.0f;
+    scrapeGraceTimeLeft = 0.0f;
+    wallGraceTimeLeft = 0.0f;
+    fatalHitEvent = false;
     scholarshipEvent = false;
     stumbleChasePending = false;
     caughtPending = false;
     playerCaught = false;
     lastChaserNear = false;
+    lastChaserOnScreen = false;
 }
 
 // 能量飲料倍率（僅供奔跑動畫使用；實際移動速度由 gameplay 的 GameplayProcessRun／game.speed 控制）。
@@ -295,6 +320,9 @@ static bool slideStartedEvent = false;
 // 急墜（見 UpdatePlayer 重力步驟），觸地時剩餘滑行時間無縫接續側身滑剷。
 static void StartSlide(Player *player)
 {
+    if (slopePitchDeg > 2.0f) {
+        return; // 上坡不可滑剷（坡底蓄勢/平地/下坡/平台可滑；空中急墜轉滑行同樣受此限制）
+    }
     slideTimeLeft = PLAYER_SLIDE_DURATION;
     slideStartedEvent = true;
     player->size.y = PLAYER_SLIDING_HEIGHT;
@@ -360,8 +388,11 @@ void UpdatePlayer(Player *player, float dt)
     landedEvent = false;
     slideStartedEvent = false;
     scholarshipEvent = false;
+    fatalHitEvent = false;
     // 本幀開始若處於碰撞反應，先不接受新的操作輸入（計時與物理仍會更新）。
     bool hitWasActive = hitTimeLeft > 0.0f;
+    // 斜坡步進驗證用上一幀 X 快照（換道側擦彈回原跑道亦用此快照）。
+    prevFrameX = player->position.x;
 
     // 1. 三跑道切換：A／左方向鍵向左、D／右方向鍵向右，並限制在 0～2 號跑道。
     if (player->lane < 0) {
@@ -398,13 +429,54 @@ void UpdatePlayer(Player *player, float dt)
         player->position.x = targetX;
     }
 
-    // 1a. 地面查詢：換道移動後依目前 (x, z) 查 groundY 與坡度（無回呼時為平面 0）。
-    //     坡度傾斜以 0.15 秒時間常數平滑，避免進出斜坡交界時姿態突跳。
-    currentGroundY = QueryGroundYAt(player->position.x, player->position.z);
+    // 1a. 地面查詢與合法抬升驗證（禁止吸上高台/穿牆）：
+    //     prevY（上一幀腳底）對 targetGroundY（本幀查詢）三條件擇一才接受新高度：
+    //     (1) 已在表面（wasGroundedPrev）且單幀沿坡高差 <= MAX_STEP_UP（沿坡爬升/下降）；
+    //     (2) targetGroundY - prevY <= MAX_STEP_UP（斜坡低端正面入口/小台階）；
+    //     (3) 空中且 prevY >= targetGroundY - 0.15（跳起/落下接近或高於表面，如跳上平台頂）。
+    //     違法時不更新 groundY：橫移切入（本幀 X 有變化）判側壁擦撞彈回原跑道並觸發危機；
+    //     直進撞入（X 未變）判正面狠撞（保護優先消耗，否則致命）。無回呼時 groundY 恆 0 皆合法。
     {
-        float slopeAlpha = dt > 0.0f ? 1.0f - expf(-dt / 0.15f) : 0.0f;
-        float slopeTarget = SlopePitchFor(player->position.x, player->position.z);
-        slopePitchDeg += (slopeTarget - slopePitchDeg) * slopeAlpha;
+        float prevY = player->position.y;
+        float prevGroundY = currentGroundY;
+        float targetGroundY = QueryGroundYAt(player->position.x, player->position.z);
+        bool wasGroundedPrev = prevY <= prevGroundY + 0.001f && verticalVelocity == 0.0f;
+        bool legal = false;
+        if (wasGroundedPrev && targetGroundY - prevGroundY <= PLAYER_MAX_STEP_UP) {
+            legal = true; // 已在表面沿坡行進（單幀坡差必然小於門檻，下坡亦含在內）
+        } else if (targetGroundY - prevY <= PLAYER_MAX_STEP_UP) {
+            legal = true; // 低端入口/小台階（爬升量在門檻內）
+        } else if (prevY >= targetGroundY - 0.15f) {
+            legal = true; // 空中接近/高於表面（跳上平台、落回坡面）
+        }
+        if (legal) {
+            currentGroundY = targetGroundY;
+            // 下坡貼地跑步：著地沿坡下降時直接跟隨新高度（單幀落差在坡度率範圍內），
+            // 不進入自由落體/下落姿勢；落差過大（陡崖邊）才由重力平滑落下。
+            if (wasGroundedPrev && verticalVelocity == 0.0f && prevY > targetGroundY &&
+                prevY - targetGroundY <= currentRunSpeed * dt * 0.45f + 0.03f) {
+                player->position.y = targetGroundY;
+            }
+        } else if (fabsf(player->position.x - prevFrameX) > 0.001f) {
+            // 側面撞牆：橫移切進高出腳底 >MAX_STEP_UP 的斜坡側壁/台側面 -> 彈回原跑道並進入危機
+            // （彈回由 PlayerTriggerStumbleDanger 統一處理；此處不更新 groundY、不吸上台）。
+            PlayerTriggerStumbleDanger(player);
+            targetX = LaneX(player->lane);
+        } else if (wallGraceTimeLeft > 0.0f) {
+            // 通行證剛擋下正面牆的寬限期：維持原地面高度通過牆面，不重複判死。
+        } else {
+            // 正面狠撞：高台垂直端面/斜坡背面直撞（保護優先，否則直接致命，與危機二次失誤同級）。
+            if (AbsorbHitInternal()) {
+                wallGraceTimeLeft = 0.40f;
+            } else {
+                StartDangerCaught(player);
+            }
+        }
+        {
+            float slopeAlpha = dt > 0.0f ? 1.0f - expf(-dt / 0.15f) : 0.0f;
+            float slopeTarget = SlopePitchFor(player->position.x, player->position.z);
+            slopePitchDeg += (slopeTarget - slopePitchDeg) * slopeAlpha;
+        }
     }
 
     // 換道側傾（Roll）：依與目標跑道的距離差決定想傾的角度（向移動方向傾），
@@ -547,6 +619,20 @@ void UpdatePlayer(Player *player, float dt)
     if (shatterTimeLeft > 0.0f) { shatterTimeLeft -= dt; if (shatterTimeLeft < 0.0f) shatterTimeLeft = 0.0f; }
     if (bumpTimeLeft > 0.0f) { bumpTimeLeft -= dt; if (bumpTimeLeft < 0.0f) bumpTimeLeft = 0.0f; }
     if (recoilTimeLeft > 0.0f) { recoilTimeLeft -= dt; if (recoilTimeLeft < 0.0f) recoilTimeLeft = 0.0f; }
+    if (dangerTimeLeft > 0.0f) {
+        dangerTimeLeft -= dt;
+        dangerAge += dt;
+        if (dangerTimeLeft <= 0.0f) {
+            dangerTimeLeft = 0.0f;
+            dangerAge = 0.0f;
+            if (autoChaseEnabled) {
+                autoChaser.chaseTimeLeft = 0.0f; // 撐過危機：教授減速退回畫面外（退後分支自動處理）
+            }
+        }
+    }
+    if (staggerTimeLeft > 0.0f) { staggerTimeLeft -= dt; if (staggerTimeLeft < 0.0f) staggerTimeLeft = 0.0f; }
+    if (scrapeGraceTimeLeft > 0.0f) { scrapeGraceTimeLeft -= dt; if (scrapeGraceTimeLeft < 0.0f) scrapeGraceTimeLeft = 0.0f; }
+    if (wallGraceTimeLeft > 0.0f) { wallGraceTimeLeft -= dt; if (wallGraceTimeLeft < 0.0f) wallGraceTimeLeft = 0.0f; }
 
     // 7. 奔跑動畫週期：僅著地奔跑時推進（滑行、跳躍、落地緩衝與碰撞時暫停擺動），
     //    推進量 = 目前遊戲速度換算的角速度 × dt，與幀率無關、隨速度加快。
@@ -711,6 +797,26 @@ bool WasPlayerSlideStarted(const Player *player)
 
 // ---- 碰撞反應與重置 ----
 
+// 致命跌倒起手：退出滑行（碰撞盒恢復站立高度）並開始後仰閃爍反應計時。
+static void StartFatalFall(Player *player)
+{
+    CancelSlide(player);
+    landTimeLeft = 0.0f;
+    jumpAnticipationLeft = 0.0f;
+    hitTimeLeft = PLAYER_HIT_DURATION;
+}
+
+// 撲抓致命入口（危機二次失誤／追逐者在畫面中輕擦／正面牆）：清危機、亮被抓與致命旗標並跌倒。
+static void StartDangerCaught(Player *player)
+{
+    dangerTimeLeft = 0.0f;
+    dangerAge = 0.0f;
+    playerCaught = true;
+    fatalHitEvent = true;
+    caughtPending = true;
+    StartFatalFall(player);
+}
+
 void TriggerPlayerHit(Player *player)
 {
     if (player == NULL) {
@@ -718,13 +824,11 @@ void TriggerPlayerHit(Player *player)
     }
     // 保護優先：學生證免疫直接無效；通行證消耗 1 次並碎裂（學生證優先、不消耗通行證）。
     if (AbsorbHitInternal()) {
-        return;
+        return; // 危機中被保護抵擋：不被抓、危機計時維持（撐過剩餘秒數自然解除）
     }
-    // 被撞時先退出滑行（碰撞盒恢復站立高度），再開始後仰閃爍反應計時。
-    CancelSlide(player);
-    landTimeLeft = 0.0f;
-    jumpAnticipationLeft = 0.0f;
-    hitTimeLeft = PLAYER_HIT_DURATION;
+    // 正面狠撞（gameplay 致命分類）與危機中再碰：直接判定被抓（教授撲抓動畫由 caughtPending／致命上升沿接續；
+    // 追逐者在畫面外時由跑入到達才呈現撲抓姿勢，旗標則在本幀即亮起供 main 結算）。
+    StartDangerCaught(player);
 }
 
 void ResetPlayerHit(Player *player)
@@ -879,24 +983,214 @@ bool PlayerAbsorbsHit(Player *player)
     return AbsorbHitInternal();
 }
 
-void PlayerTriggerStumble(Player *player)
+void PlayerTriggerStumbleDanger(Player *player)
 {
-    bool hasPass;
     if (player == NULL) {
         return;
     }
-    hasPass = passCharges > 0 && passTimeLeft > 0.0f;
-    // 緊追中再次失誤且無保護：教授撲抓（IsPlayerCaught）。
-    if (lastChaserNear && invincibleTimeLeft <= 0.0f && !hasPass) {
-        caughtPending = true;
-        playerCaught = true;
+    // 保護優先：學生證免疫（彈開回穩）＞ 通行證（消耗碎裂＋受震後仰）；皆不進入危機、不被抓。
+    if (AbsorbHitInternal()) {
         return;
     }
-    // 有通行證且非學生證：消耗次數抵擋本次絆倒（碎裂特效），教授仍重新緊追。
-    if (invincibleTimeLeft <= 0.0f && hasPass) {
-        AbsorbHitInternal();
+    // 換道側擦彈回：退回變更前跑道（跨多幀換道時 prevLaneFrame 已是目標跑道，改以目標方向反推來源跑道）
+    // 並回到上一幀 X，之後由換道平滑移動自然退回來源跑道中心（被抓分支同樣先彈回再跌倒）。
+    if (fabsf(player->position.x - (float)LaneX(player->lane)) > 0.001f) {
+        float targetXNow = (float)LaneX(player->lane);
+        int originLane = player->lane + (targetXNow > player->position.x ? -1 : 1);
+        if (originLane < 0) originLane = 0;
+        if (originLane > LANE_COUNT - 1) originLane = LANE_COUNT - 1;
+        player->lane = originLane;
+        player->position.x = prevFrameX;
+    }
+    if (dangerTimeLeft > 0.0f) {
+        // 危機中再次碰撞：教授撲抓致命（跌倒姿勢＋致命事件旗標，教授緊追動畫由 caughtPending 接續）。
+        StartDangerCaught(player);
+        return;
+    }
+    if (lastChaserOnScreen) {
+        // 追逐者已在畫面中（開局緊追等）：第一次輕擦就直接被抓，不必等第二次。
+        StartDangerCaught(player);
+        return;
+    }
+    // 首次輕擦：進入危機 5.5 秒，教授由畫面外跑入緊追；踉蹌視覺不鎖任何操作輸入。
+    dangerTimeLeft = 5.5f;
+    dangerAge = 0.0f;
+    staggerTimeLeft = 0.45f;
+    scrapeGraceTimeLeft = 0.35f;
+    // 跳躍擦頂脫離緩衝：空中輕擦時給一點向上速度，避免卡進低矮障礙盒。
+    if ((IsPlayerJumping(player) || IsPlayerFalling(player)) && verticalVelocity < 2.5f) {
+        verticalVelocity = 2.5f;
     }
     stumbleChasePending = true;
+}
+
+void PlayerTriggerStumble(Player *player)
+{
+    // 相容舊介面（含鍵盤 K 測試）：等同手動觸發一次危機狀態（無保護時）。
+    PlayerTriggerStumbleDanger(player);
+}
+
+bool IsPlayerInDanger(const Player *player)
+{
+    return player != NULL && dangerTimeLeft > 0.0f;
+}
+
+bool PlayerIsChaserOnScreen(const Player *player)
+{
+    return player != NULL && lastChaserOnScreen;
+}
+
+float GetPlayerDangerTimeLeft(const Player *player)
+{
+    return player != NULL ? dangerTimeLeft : 0.0f;
+}
+
+Vector2 PlayerGetDangerShakeOffset(const Player *player)
+{
+    Vector2 offset = {0.0f, 0.0f};
+    float decay;
+    if (player == NULL || dangerTimeLeft <= 0.0f || dangerAge > 0.55f) {
+        return offset;
+    }
+    // 觸發瞬間明顯微晃：正弦衰減（振幅約 ±0.07／0.10 公尺、約 0.5 秒收斂），純視覺平移不改視角。
+    decay = expf(-dangerAge * 8.0f);
+    offset.x = sinf(dangerAge * 72.0f) * 0.070f * decay;
+    offset.y = sinf(dangerAge * 58.0f) * 0.100f * decay;
+    return offset;
+}
+
+bool PlayerIsInScrapeGrace(const Player *player)
+{
+    return player != NULL && scrapeGraceTimeLeft > 0.0f;
+}
+
+bool WasPlayerFatalHit(const Player *player)
+{
+    return player != NULL && fatalHitEvent;
+}
+
+PlayerHitClass PlayerClassifyObstacleHit(const Player *player, const BoundingBox *obstacleBox,
+                                         const BoundingBox *previousBox)
+{
+    BoundingBox cur;
+    float overlapX;
+    float overlapY;
+    float obsW;
+    float ratio;
+    bool laneChanging;
+    bool airborne;
+    if (player == NULL || obstacleBox == NULL) {
+        return PLAYER_HIT_FATAL;
+    }
+    cur = PlayerBounds(player);
+    overlapX = fminf(cur.max.x, obstacleBox->max.x) - fmaxf(cur.min.x, obstacleBox->min.x);
+    if (overlapX < 0.0f) overlapX = 0.0f;
+    overlapY = fminf(cur.max.y, obstacleBox->max.y) - fmaxf(cur.min.y, obstacleBox->min.y);
+    if (overlapY < 0.0f) overlapY = 0.0f;
+    obsW = obstacleBox->max.x - obstacleBox->min.x;
+    ratio = obsW > 0.0f ? overlapX / obsW : 1.0f;
+    laneChanging = false;
+    if (previousBox != NULL) {
+        float curCx = (cur.min.x + cur.max.x) * 0.5f;
+        float prevCx = (previousBox->min.x + previousBox->max.x) * 0.5f;
+        if (fabsf(curCx - prevCx) > 0.02f) {
+            laneChanging = true;
+        }
+    }
+    if (fabsf(player->position.x - (float)LaneX(player->lane)) > 0.05f) {
+        laneChanging = true;
+    }
+    airborne = IsPlayerJumping(player) || IsPlayerFalling(player);
+    // 跳躍擦頂：空中有重疊但縱向僅淺淺壓過障礙頂緣 → 輕擦（起跳/落地脫離緩衝）。
+    if (airborne && overlapY > 0.0f && overlapY < 0.45f && cur.min.y > obstacleBox->min.y) {
+        return PLAYER_HIT_LIGHT;
+    }
+    // 換道途中側擦障礙邊緣（穿透 <=60%）→ 輕擦進入危機。
+    if (laneChanging && ratio <= 0.60f) {
+        return PLAYER_HIT_LIGHT;
+    }
+    // 穩定同跑道：穿透 >55% 視為正面深撞狠撞；邊緣淺擦（<=55%）→ 輕擦。
+    if (ratio <= 0.55f) {
+        return PLAYER_HIT_LIGHT;
+    }
+    return PLAYER_HIT_FATAL;
+}
+
+// 紅色暗角貼圖：中央 r<0.35 全透明，向外 smoothstep 漸層至 (215,25,25) 半透明紅（只建一次）。
+static void EnsureDangerVignetteTexture(void)
+{
+    Image img;
+    int x;
+    int y;
+    if (dangerTexReady || dangerTexFailed) {
+        return;
+    }
+    img = GenImageColor(256, 256, (Color){215, 25, 25, 0});
+    if (img.data == NULL || img.width != 256 || img.height != 256 || img.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) {
+        UnloadImage(img);
+        dangerTexFailed = true;
+        return;
+    }
+    for (y = 0; y < 256; y++) {
+        for (x = 0; x < 256; x++) {
+            float dx = ((float)x - 127.5f) / 127.5f;
+            float dy = ((float)y - 127.5f) / 127.5f;
+            float r = sqrtf(dx * dx + dy * dy);
+            float t = ClampFloat((r - 0.35f) / 0.60f, 0.0f, 1.0f);
+            float smooth = t * t * (3.0f - 2.0f * t);
+            unsigned char *px = (unsigned char *)img.data + (y * 256 + x) * 4;
+            px[0] = 215;
+            px[1] = 25;
+            px[2] = 25;
+            px[3] = (unsigned char)(smooth * 255.0f);
+        }
+    }
+    dangerVignetteTex = LoadTextureFromImage(img);
+    UnloadImage(img);
+    if (dangerVignetteTex.id > 0) {
+        dangerTexReady = true;
+    } else {
+        dangerTexFailed = true;
+    }
+}
+
+void PlayerDrawDangerOverlay(const Player *player)
+{
+    float alpha;
+    float pulse;
+    Rectangle src = {0.0f, 0.0f, 256.0f, 256.0f};
+    Rectangle dst;
+    if (player == NULL || dangerTimeLeft <= 0.0f) {
+        return;
+    }
+    EnsureDangerVignetteTexture();
+    if (!dangerTexReady) {
+        return;
+    }
+    // 透明度曲線：觸發初 0.15 秒明顯（0.42→0.24）→ 危機期間呼吸脈衝 0.16~0.26 → 最後 1 秒平滑淡出。
+    if (dangerAge < 0.15f) {
+        float t = ClampFloat(dangerAge / 0.15f, 0.0f, 1.0f);
+        float smooth = t * t * (3.0f - 2.0f * t);
+        alpha = 0.42f + (0.24f - 0.42f) * smooth;
+    } else if (dangerTimeLeft < 1.0f) {
+        float t = ClampFloat(dangerTimeLeft, 0.0f, 1.0f);
+        alpha = 0.21f * t * t * (3.0f - 2.0f * t);
+    } else {
+        pulse = 0.5f + 0.5f * sinf(dangerAge * 4.0f);
+        alpha = 0.16f + 0.10f * pulse;
+    }
+    dst = (Rectangle){0.0f, 0.0f, (float)GetScreenWidth(), (float)GetScreenHeight()};
+    DrawTexturePro(dangerVignetteTex, src, dst, (Vector2){0.0f, 0.0f}, 0.0f,
+                   Fade((Color){255, 255, 255, 255}, alpha));
+}
+
+void PlayerUnload(void)
+{
+    if (dangerTexReady) {
+        UnloadTexture(dangerVignetteTex);
+        dangerVignetteTex = (Texture2D){0};
+        dangerTexReady = false;
+    }
 }
 
 bool IsPlayerCaught(const Player *player)
@@ -2634,6 +2928,12 @@ static void DrawRigPlayer(const Player *player, const PlayerRigPose *pose)
         }
         rlTranslatef(base.x, base.y + celebrateHop, base.z + pose->rootBackOffset); // HIT 跌倒時根節點後移，不伸入障礙盒
         rlRotatef(reactionPitch, 1.0f, 0.0f, 0.0f);
+        if (staggerTimeLeft > 0.0f) {
+            // 危機踉蹌：衰減側搖（純視覺，不鎖輸入、不改判定）。
+            float staggerCurve = staggerTimeLeft / 0.45f;
+            float staggerAge = 0.45f - staggerTimeLeft;
+            rlRotatef(sinf(staggerAge * 28.0f) * 6.0f * staggerCurve, 0.0f, 0.0f, 1.0f);
+        }
     }
     rlRotatef(-laneRoll * RAD2DEG, 0.0f, 0.0f, 1.0f);
     rlScalef(scaleXZ, scaleY, scaleXZ);
@@ -3105,7 +3405,7 @@ static void DrawGroundShadow(const Player *player)
 {
     static const float layerRadii[4] = {0.56f, 0.47f, 0.39f, 0.32f};
     static const float layerAlphas[4] = {0.03f, 0.08f, 0.16f, 0.26f};
-    float groundY = QueryGroundYAt(player->position.x, player->position.z);
+    float groundY = currentGroundY; // 已接受的合法地面（違法側牆/正面牆時不吸上台面）
     float airHeight = player->position.y - groundY;
     if (airHeight < 0.0f) {
         airHeight = 0.0f;
@@ -3169,7 +3469,7 @@ static void DrawPowerUpEffects(const Player *player)
         DrawSphereWires(center, r, 8, 12, Fade((Color){120, 190, 255, 255}, 0.35f));
     }
     if (fxMagnet) {
-        float groundY = QueryGroundYAt(player->position.x, player->position.z);
+        float groundY = currentGroundY;
         for (i = 0; i < 3; i++) {
             float phase = FractFloat(powerAnimTime * 0.6f + (float)i / 3.0f);
             float rr = 0.4f + phase * 2.2f;
@@ -3288,6 +3588,7 @@ void ResetProfessorChaser(ProfessorChaser *chaser)
     caughtPending = false;
     playerCaught = false;
     lastChaserNear = false;
+    lastChaserOnScreen = false;
 }
 
 void TriggerProfessorChase(ProfessorChaser *chaser, const Player *player)
@@ -3302,6 +3603,7 @@ void TriggerProfessorChase(ProfessorChaser *chaser, const Player *player)
     chaser->chaseDistance = 0.80f;
     chaser->grabTimeLeft = 0.0f;
     chaser->runInTimeLeft = 0.0f;
+    chaser->runInCatch = false;
     chaser->retreatSpeed = 0.0f;
     chaser->position.z = player->position.z + 0.80f;
 }
@@ -3354,8 +3656,10 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
             if (dzNow <= 1.6f) {
                 playerCaught = true;
                 chaser->runInTimeLeft = 0.0f;
+                chaser->runInCatch = true;
                 chaser->grabTimeLeft = 0.9f;
             } else {
+                chaser->runInCatch = true; // 跑入到達才撲抓（危機召回的 runInCatch=false 只緊追不抓）
                 if (dzNow > 6.0f) { // 已退後隱藏（鏡頭外）：放到鏡頭下方畫面外 +6.0，隨即衝刺跑入
                     chaser->position.z = player->position.z + 6.0f;
                     chaser->laneX = player->position.x + 0.35f;
@@ -3371,15 +3675,27 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
             playerCaught = true;
             chaser->grabTimeLeft = 0.7f;
         } else {
-            // 重新緊追：衝回玩家後方 Z = +0.80，緊追 5.5 秒。
+            // 危機召回/重新緊追：不瞬移。近處直接緊追；遠處/隱藏時放到畫面外 +6.0 以 runIn 跑入（不撲抓）。
+            float dzNow = chaser->position.z - player->position.z;
             chaser->visible = true;
             chaser->active = true;
-            chaser->chaseTimeLeft = 5.5f;
             chaser->chaseDistance = 0.80f;
             chaser->grabTimeLeft = 0.0f;
-            chaser->runInTimeLeft = 0.0f;
+            chaser->runInCatch = false;
             chaser->retreatSpeed = 0.0f;
-            chaser->position.z = player->position.z + 0.80f;
+            if (dzNow <= 1.6f) {
+                chaser->runInTimeLeft = 0.0f;
+                chaser->chaseTimeLeft = 5.5f;
+            } else {
+                if (dzNow > 6.0f) {
+                    chaser->position.z = player->position.z + 6.0f;
+                    chaser->laneX = player->position.x + 0.35f;
+                    chaser->position.x = chaser->laneX;
+                    dzNow = 6.0f;
+                }
+                chaser->runInTimeLeft = ClampFloat((dzNow - 0.85f) / 11.0f, 0.25f, 0.6f);
+                chaser->chaseTimeLeft = 5.5f + chaser->runInTimeLeft;
+            }
         }
     }
     if (chaser->chaseTimeLeft > 0.0f) {
@@ -3399,7 +3715,24 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
     chaser->laneX += ((player->position.x + 0.35f) - chaser->laneX) * followAlpha;
     chaser->position.x = chaser->laneX;
     // 斜坡同步：依追逐者自身 (x, z) 查詢地面與坡度（換道延遲後位置），坡度傾斜平滑趨近。
-    chaserGroundY = QueryGroundYAt(chaser->position.x, chaser->position.z);
+    // 抬升門檻與玩家相同（MAX_STEP_UP 三條件）：違法吸台時不更新接受高度（不彈回，僅維持原高度跟隨）。
+    {
+        float targetGroundY = QueryGroundYAt(chaser->position.x, chaser->position.z);
+        bool wasGroundedPrevC = chaser->position.y <= chaser->groundY + 0.001f && chaser->verticalVelocity == 0.0f;
+        bool legalC = (wasGroundedPrevC && targetGroundY - chaser->groundY <= PLAYER_MAX_STEP_UP) ||
+                      (targetGroundY - chaser->position.y <= PLAYER_MAX_STEP_UP) ||
+                      (chaser->position.y >= targetGroundY - 0.15f);
+        if (legalC) {
+            float prevChaserY = chaser->position.y;
+            chaser->groundY = targetGroundY;
+            // 下坡貼地小跑（與玩家相同跟隨規則，避免下坡離地切換下落姿勢）。
+            if (wasGroundedPrevC && chaser->verticalVelocity == 0.0f && prevChaserY > targetGroundY &&
+                prevChaserY - targetGroundY <= GetPlayerRunSpeed() * dt * 0.45f + 0.03f) {
+                chaser->position.y = targetGroundY;
+            }
+        }
+        chaserGroundY = chaser->groundY;
+    }
     {
         float slopeTarget = SlopePitchFor(chaser->position.x, chaser->position.z);
         chaser->slopePitchDeg += (slopeTarget - chaser->slopePitchDeg) * followAlpha;
@@ -3412,9 +3745,12 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
         if (chaser->position.z - tz <= step || chaser->runInTimeLeft <= dt) {
             chaser->position.z = tz;
             chaser->runInTimeLeft = 0.0f;
-            chaser->chaseTimeLeft = 0.0f;
-            chaser->grabTimeLeft = 0.9f;
-            playerCaught = true; // 跑入到達身後才正式被抓到
+            if (chaser->runInCatch) {
+                chaser->chaseTimeLeft = 0.0f;
+                chaser->grabTimeLeft = 0.9f;
+                playerCaught = true; // 跑入到達身後才正式被抓到
+            }
+            // 非撲抓跑入（危機召回）：到達後維持 chaseTimeLeft（已預先設定約 5.5 秒）繼續緊追。
         } else {
             chaser->position.z -= step;
             chaser->runInTimeLeft -= dt;
@@ -3434,6 +3770,8 @@ void UpdateProfessorChaser(ProfessorChaser *chaser, const Player *player, float 
     }
     lastChaserNear = chaser->visible && chaser->chaseTimeLeft > 0.0f &&
                      (chaser->position.z - player->position.z) < 2.5f;
+    lastChaserOnScreen = chaser->started && chaser->visible &&
+                         (chaser->position.z - player->position.z) < 6.0f;
     // 同步閃避：玩家起跳沿 → 教授起跳；玩家滑行中 → 教授低頭（鏡像同一批障礙物）。
     {
         bool pJump = IsPlayerJumping(player);
@@ -3492,7 +3830,7 @@ static void DrawChaserShadow(const ProfessorChaser *chaser)
 {
     static const float layerRadii[4] = {0.56f, 0.47f, 0.39f, 0.32f};
     static const float layerAlphas[4] = {0.03f, 0.08f, 0.16f, 0.26f};
-    float groundY = QueryGroundYAt(chaser->position.x, chaser->position.z);
+    float groundY = chaser->groundY; // 已接受的合法地面（與玩家相同門檻）
     float airHeight = chaser->position.y - groundY;
     if (airHeight < 0.0f) {
         airHeight = 0.0f;
@@ -3546,7 +3884,7 @@ static void DrawProfessorChaserModel(const ProfessorChaser *chaser)
     const Color eyeBlack = {18, 18, 20, 255};
     float run = chaser->runCycle;
     float swing = sinf(run);
-    bool airborne = chaser->position.y > QueryGroundYAt(chaser->position.x, chaser->position.z) + 0.001f ||
+    bool airborne = chaser->position.y > chaser->groundY + 0.001f ||
                     chaser->verticalVelocity > 0.0f;
     bool duck = chaser->slideTimeLeft > 0.0f;
     bool grab = chaser->grabTimeLeft > 0.0f;

@@ -68,9 +68,21 @@ static void UpdateRun(Game *game, CampusSystem *campus, float dt)
         game->distance = previousDistance;
         return;
     }
-    if (result.gameOverTriggered) {
+    if (result.stumbleTriggered) {
+        // 輕擦/受保護抵擋（不死亡）：進入危機狀態或消耗保護（玩家模組處理彈開/碎裂/召回教授）；
+        // 若此次輕擦因追逐者已在畫面中直接被抓（致命旗標已亮），順帶補結算避免漏結算。
+        PlayerTriggerStumbleDanger(player);
+        if (WasPlayerFatalHit(player) && game->state == GAME_RUNNING) {
+            GameplayGameOver(game);
+        }
+        NotifyUI(UI_HIT);
+    } else if (result.gameOverTriggered) {
         // 碰撞反應與音效只在首次命中時觸發一次，結算已由 Gameplay 完成。
         TriggerPlayerHit(player);
+        NotifyUI(UI_HIT);
+    } else if (WasPlayerFatalHit(player) && game->state == GAME_RUNNING) {
+        // 玩家端判定致命（斜坡正面牆/危機二次失誤）而 gameplay 未結算：補結算（跌倒姿勢已由玩家模組觸發）。
+        GameplayGameOver(game);
         NotifyUI(UI_HIT);
     }
 }
@@ -130,8 +142,11 @@ int main(void)
         // 相機隨玩家腳下坡面微幅跟隨（地面高 2.4 時同升，避免角色離開畫面；平地不變）。
         {
             float camGround = GetPlayerGroundHeight(game.player.position.x, 0.0f);
-            camera.position.y = 4.0f + camGround * 0.75f;
-            camera.target.y = 1.0f + camGround * 0.75f;
+            Vector2 shake = PlayerGetDangerShakeOffset(&game.player); // 進入危機瞬間微晃（約 0.35 秒衰減，不改視角）
+            camera.position.x = shake.x;
+            camera.position.y = 4.0f + camGround * 0.75f + shake.y;
+            camera.target.x = shake.x;
+            camera.target.y = 1.0f + camGround * 0.75f + shake.y;
         }
         BeginDrawing();
         ClearBackground(SKYBLUE);
@@ -141,12 +156,14 @@ int main(void)
         DrawPlayer(&game.player);
         DrawStudentIdShield(&game, PlayerBounds(&game.player), camera.position); // 組員學生證藍盾（不透明場景與角色之後）
         EndMode3D();
+        PlayerDrawDangerOverlay(&game.player); // 紅色受傷暗角（2D 疊加，UI 在其上層不被遮擋）
         DrawUI(&game);
         EndDrawing();
     }
 
     UnloadUI();
     UnloadCampus();
+    PlayerUnload(); // 釋放紅色暗角貼圖
     CloseWindow();
     return 0;
 }
