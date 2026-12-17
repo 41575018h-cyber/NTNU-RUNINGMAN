@@ -991,7 +991,9 @@ void DrawCampus(float distance) {
 void UnloadCampus(void) {
     if (gTexNtnuGateSign.id) UnloadTexture(gTexNtnuGateSign);
     gTexNtnuGateSign = (Texture2D){0};
-    gGateSignTextureLoaded = false;
+    if (gTexAuditoriumSign.id) UnloadTexture(gTexAuditoriumSign);
+    gTexAuditoriumSign = (Texture2D){0};
+    gSignTexturesLoaded = false;
 }
 
 float CampusGetLaneX(const CampusSystem *campus, int laneIndex) {
