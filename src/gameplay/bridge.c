@@ -30,10 +30,10 @@ void GPResetRun(Game *game, CampusSystem *campus, GameState state)
     pickupAge = hitAge = -1;
     pickupMask = previous = 0;
     for(int i=0;i<ITEM_TYPE_COUNT;i++) release[i]=0;
-    SetUIItemTime(0, 0);
+    SetUIItems(state, NULL, NULL, 0);
 }
 
-static bool advance(Game *game, CampusSystem *campus, float dt)
+static bool advance(Game *game, CampusSystem *campus, float dt, GameplayRunResult *events)
 {
     // Campus 在重設及每次成功推進後已補齊前方障礙。Z 是絕對里程。
     GameplayObstacle boxes[GAMEPLAY_MAX_OBSTACLES];
@@ -58,6 +58,7 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
     float start = game->distance;
     GameplayRunResult r = GameplayProcessRun(game, &step, boxes, count, through);
     if (!r.processed) return false;
+    *events = r;
     CampusUpdateWorld(campus, game->distance, game->speed, (float)r.elapsed);
     if (WasPlayerJumpStarted(player)) NotifyUI(UI_JUMP);
     if (WasPlayerSlideStarted(player)) NotifyUI(UI_SLIDE);
@@ -67,7 +68,6 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
         pickupAge = 0;
         pickupMask = 0;
         for(int i=0;i<r.itemsCollected;i++) pickupMask |= 1u<<r.pickups[i];
-        NotifyUI(UI_PICKUP);
     }
     // 只讀取核心狀態的下降沿。暫停、選單與死亡不推進演出。
     GPFrame now;
@@ -103,6 +103,7 @@ static bool advance(Game *game, CampusSystem *campus, float dt)
 
 bool GPUpdateGame(Game *game, CampusSystem *campus, float dt)
 {
+    GameplayRunResult events = {0};
     switch (UpdateUI(game, dt)) {
         case UI_START: case UI_RESTART: GPResetRun(game, campus, GAME_RUNNING); break;
         case UI_HOME: GPResetRun(game, campus, GAME_MENU); break;
@@ -113,7 +114,7 @@ bool GPUpdateGame(Game *game, CampusSystem *campus, float dt)
         case UI_QUIT: return false;
         case UI_NONE:
             if (game->state == GAME_RUNNING) {
-                if (!advance(game, campus, dt)) {
+                if (!advance(game, campus, dt, &events)) {
                     TraceLog(LOG_WARNING, "Gameplay: rejected step, check campus coverage and IDs");
                     return false;
                 }
@@ -122,12 +123,9 @@ bool GPUpdateGame(Game *game, CampusSystem *campus, float dt)
             break;
     }
     GameplayStats s = GetGameplayStats();
-    SetUIStats((UIStats){s.score, s.coins, s.best, s.newRecord});
     GameplayItemStats items = GetGameplayItemStats();
-    int best = 0;
-    for (int i = 1; i < ITEM_TYPE_COUNT; i++)
-        if (items.remaining[i] > items.remaining[best]) best = i;
-    SetUIItemTime((float)items.remaining[best], (float)items.duration[best]);
+    SetUIItems(game->state, &items, events.processed ? &events : NULL, dt);
+    SetUIStats((UIStats){s.score, s.coins, s.best, s.newRecord});
     return true;
 }
 

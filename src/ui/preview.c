@@ -6,6 +6,13 @@
 #include "campus/campus.h"
 #include "player/player.h"
 
+// 獨立預覽沒有連結 gameplay.c；讓 Player 與 HUD 讀取同一份示範資料。
+static GameplayItemStats items;
+GameplayItemStats GetGameplayItemStats(void)
+{
+    return items;
+}
+
 int main(void)
 {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE);
@@ -17,7 +24,7 @@ int main(void)
     Camera3D camera = {{0, 4, 7}, {0, 1, -5}, {0, 1, 0}, 55, CAMERA_PERSPECTIVE};
     UIStats sample = {.best = 8910};
     int startingBest = sample.best;
-    float itemTime = 0;
+    int nextItem = 0;
     bool quit = false;
     while (!quit && !WindowShouldClose()) {
         float dt = GetFrameTime();
@@ -27,30 +34,42 @@ int main(void)
                 startingBest = sample.best;
                 sample = (UIStats){0, 0, sample.best, false};
                 game.distance = 0;
-                itemTime = 0;
+                items = (GameplayItemStats){0};
+                nextItem = 0;
                 game.state = GAME_RUNNING;
                 break;
             case UI_RESUME: game.state = GAME_RUNNING; break;
             case UI_PAUSE: game.state = GAME_PAUSED; break;
             case UI_HOME:
                 sample = (UIStats){.best = sample.best};
+                items = (GameplayItemStats){0};
                 game.state = GAME_MENU;
                 break;
             case UI_QUIT: quit = true; break;
             case UI_NONE: break;
         }
         // 固定展示資料，供檢查位數、版面與結算提示。
+        GameplayRunResult events = {0};
         if (game.state == GAME_RUNNING) {
             game.distance += RUN_SPEED * dt;
             if (IsKeyPressed(KEY_J)) NotifyUI(UI_JUMP);
             if (IsKeyPressed(KEY_S)) NotifyUI(UI_SLIDE);
             if (IsKeyPressed(KEY_H)) NotifyUI(UI_HIT);
-            itemTime = fmaxf(0, itemTime - dt);
+            for (int i = 0; i < ITEM_TYPE_COUNT; i++)
+                items.remaining[i] = fmax(0, items.remaining[i] - dt);
             if (IsKeyPressed(KEY_I)) {
-                NotifyUI(UI_PICKUP);
-                itemTime = 8;
+                static const double seconds[] = {5, 8, 5, 10, 10, 0};
+                events.pickups[events.itemsCollected++] = (GameplayItemType)nextItem;
+                items.remaining[nextItem] = items.duration[nextItem] = seconds[nextItem];
+                if (nextItem == ITEM_SCHOLARSHIP) sample.coins += 10;
+                nextItem = (nextItem + 1) % ITEM_TYPE_COUNT;
             }
-            SetUIItemTime(itemTime, 8);
+            if (IsKeyPressed(KEY_B) && items.remaining[ITEM_CAMPUS_PASS] > 0) {
+                items.remaining[ITEM_CAMPUS_PASS] = 0;
+                events.passConsumed = true;
+            }
+            items.passAvailable = items.remaining[ITEM_CAMPUS_PASS] > 0;
+            items.speedMultiplier = items.remaining[ITEM_ENERGY_DRINK] > 0 ? 1.3f : 1;
             if (IsKeyPressed(KEY_F)) sample.score += 100;
             if (IsKeyPressed(KEY_R)) sample.score = sample.best + 100;
             if (IsKeyPressed(KEY_C)) sample.coins++;
@@ -76,6 +95,8 @@ int main(void)
             sample.newRecord = sample.score > startingBest;
             sample.best = sample.newRecord ? sample.score : startingBest;
         }
+        if (game.state == GAME_OVER) items = (GameplayItemStats){0};
+        SetUIItems(game.state, &items, &events, dt);
         SetUIStats(sample);
         BeginDrawing();
         ClearBackground(SKYBLUE);
